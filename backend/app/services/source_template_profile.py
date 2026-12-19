@@ -12,7 +12,7 @@ import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -20,8 +20,13 @@ from app.core.extract.specification import extract_writing_specification, _text
 from app.core.extract.xml_utils import NS, load_part, qn
 from app.models.template import DEFAULT_STYLES, PaperTemplate, TextStyle, SectionType
 from app.services.secret_store import _require_master_key
+from app.services.semantic_ir_binding import resolve_semantic_cover_slots, resolve_semantic_instruction_removals
+from app.services.template_fact_bundle import build_template_fact_bundle
+from app.services.template_llm_compiler import TemplateSemanticIR, validate_ir_grounding
 
-PROFILE_VERSION = "word-master/6"
+LEGACY_PROFILE_VERSION = "word-master/6"
+PROFILE_VERSION = "word-master/7"
+SUPPORTED_PROFILE_VERSIONS = (LEGACY_PROFILE_VERSION, PROFILE_VERSION)
 
 
 class ProfileError(ValueError):
@@ -83,6 +88,26 @@ class ConfirmWritingProfile(BaseModel):
     remove_unmatched_toc_entries: bool = False
     preserve_manuscript_structure: bool = False
     proposal_id: str = ""
+    # Only explicit candidates the server detected in word/document.xml's
+    # body may be confirmed away; see app.services.sample_placeholders.
+    confirmed_sample_placeholder_ids: list[str] = Field(default_factory=list)
+    # Governs whether body chapters follow the master's H1/H2/H3 archetypes
+    # (students may rename/add/remove body chapters) or stay fully fixed.
+    # None lets the compiler default to "dynamic_archetype" when the master
+    # has valid body heading archetypes.
+    chapter_policy_mode: Literal["dynamic_archetype", "fixed"] | None = None
+    # Teacher-adjusted or accepted TemplateSemanticIR (template-semantic-ir/1).
+    # Re-validated and re-grounded against this source's own fact bundle
+    # below — never trusted as-is, whatever the client claims it contains.
+    semantic_ir: dict[str, Any] | None = None
+    # Teacher decisions on spec-vs-master conflicts (P1-1), keyed by the
+    # conflict's own code. Validated below against the codes actually present
+    # in semantic_ir.conflicts_for_teacher — never trusted as-is.
+    resolved_conflicts: dict[str, Literal["use_spec", "use_master", "acknowledge"]] = Field(default_factory=dict)
+    # Phase P1-2: explicit figure/table caption numbering policy. Validated
+    # strictly (fail-closed) against app.services.caption_numbering's
+    # whitelist in compile_profile — never trusted as-is.
+    caption_policy: dict[str, str] | None = None
 
 
 def digest(value: Any) -> str:
@@ -113,7 +138,11 @@ def execution_basis(template: PaperTemplate) -> dict:
 def sign_profile(profile: dict) -> dict:
     result = {k: v for k, v in profile.items() if k not in {"signature", "profile_sha256"}}
     result["profile_sha256"] = digest(result)
-    result["signature"] = hmac.new(_require_master_key(), (PROFILE_VERSION + result["profile_sha256"]).encode(), hashlib.sha256).hexdigest()
+    # Bind to whatever version is actually stored, so an already-frozen
+    # word-master/6 profile keeps verifying identically once newly
+    # compiled profiles move on to word-master/7.
+    bound_version = result.get("compiler_version", PROFILE_VERSION)
+    result["signature"] = hmac.new(_require_master_key(), (bound_version + result["profile_sha256"]).encode(), hashlib.sha256).hexdigest()
     return result
 
 
@@ -162,7 +191,7 @@ def verify_profile(template: PaperTemplate, source: bytes | None) -> dict:
     profile = template.source_execution
     if not profile:
         raise ProfileError("此模板尚未确认母版填充与撰写规范")
-    if profile.get("compiler_version") != PROFILE_VERSION:
+    if profile.get("compiler_version") not in SUPPORTED_PROFILE_VERSIONS:
         raise ProfileError("模板执行配置版本已更新，请重新确认母版填充与撰写规范")
     calculated = sign_profile(profile)
     if not hmac.compare_digest(str(profile.get("signature", "")), calculated["signature"]) or profile.get("profile_sha256") != calculated["profile_sha256"]:
@@ -525,6 +554,85 @@ def _automatic_heading_evidence(source: bytes, source_nodes: dict) -> tuple[dict
     return labels, uses, numbered_heading_indexes
 
 
+_BODY_HEADING_KINDS = ("heading1", "heading2", "heading3")
+
+
+def _majority_value(values):
+    values = list(values)
+    if not values:
+        return None
+    counts = Counter(json.dumps(v, sort_keys=True, ensure_ascii=False) for v in values)
+    return json.loads(counts.most_common(1)[0][0])
+
+
+def _compile_chapter_policy(headings: list[dict], request: ConfirmWritingProfile, automatic_headings: dict) -> dict:
+    """Derive the dynamic-vs-fixed body chapter policy from the master's headings.
+
+    Body chapters (heading1/heading2/heading3) become editable archetypes when
+    valid examples exist and the teacher did not force "fixed"; every other
+    role (cover, abstract, keywords, toc, references, acknowledgement,
+    appendix) always stays a fixed anchor.
+    """
+    body_heading_keys = [h["key"] for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    fixed_roles = sorted({h["kind"] for h in headings if h["kind"] not in _BODY_HEADING_KINDS})
+    archetypes = {}
+    for kind in _BODY_HEADING_KINDS:
+        entries = [h for h in headings if h["kind"] == kind]
+        if not entries:
+            continue
+        numbered = [e for e in entries if e["index"] in automatic_headings]
+        archetypes[kind] = {
+            "sample_key": entries[0]["key"],
+            "title_style_id": _majority_value(e["title_style_id"] for e in entries),
+            "properties": _majority_value(e["properties"] for e in entries),
+            "title_properties": _majority_value(e["title_properties"] for e in entries),
+            "separator_properties": _majority_value(e["separator_properties"] for e in entries),
+            "numbering": {
+                "automatic": bool(numbered),
+                "num_id": _majority_value(automatic_headings[e["index"]][1] for e in numbered) if numbered else None,
+            },
+        }
+    has_body_archetypes = "heading1" in archetypes
+    if request.chapter_policy_mode == "fixed" or not has_body_archetypes:
+        return {"mode": "fixed", "archetypes": {}, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
+    return {"mode": "dynamic_archetype", "archetypes": archetypes, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
+
+
+_PRIMARY_TOC_HEADINGS = {"目录", "contents"}
+_SECONDARY_TOC_HEADINGS = {"图目录", "插图目录", "表目录", "附表目录", "listoffigures", "listoftables"}
+
+
+def _nearest_preceding_heading_text(paragraph) -> str:
+    """Phase P1-2: find the nearest non-blank paragraph text before a TOC
+    field paragraph, walking out through an enclosing content control (a
+    Word automatic directory's only extra container) when exhausted."""
+    node = paragraph
+    while node is not None:
+        sibling = node.getprevious()
+        while sibling is not None:
+            if sibling.tag == qn("w:p"):
+                text = _text(sibling).strip()
+                if text:
+                    return text
+            sibling = sibling.getprevious()
+        parent = node.getparent()
+        if parent is None or parent.tag == qn("w:body"):
+            return ""
+        node = parent
+    return ""
+
+
+def _toc_field_kind(paragraph) -> str | None:
+    """Classify a Word TOC field paragraph as the primary directory or a
+    secondary figure/table list, from its nearest preceding heading text."""
+    heading = norm(_nearest_preceding_heading_text(paragraph))
+    if heading in _PRIMARY_TOC_HEADINGS:
+        return "primary"
+    if heading in _SECONDARY_TOC_HEADINGS:
+        return "secondary"
+    return None
+
+
 def compile_profile(template: PaperTemplate, source_path: Path, request: ConfirmWritingProfile, *, actor: str,
                     preserve_manuscript_heading_text: bool = False) -> PaperTemplate:
     if not request.accept_recommended or not request.accept_new_object_defaults:
@@ -532,14 +640,43 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     from app.services.source_template_safety import audit_source_package
     raw_source = source_path.read_bytes()
     audit_source_package(raw_source)
+    semantic_cover_slots: list[dict] = []
+    semantic_instruction_removals: list[dict] = []
+    semantic_digit_rule: dict | None = None
+    semantic_caption_policy: dict | None = None
+    conflicts_by_code: dict[str, Any] = {}
+    if request.semantic_ir is not None:
+        try:
+            semantic_ir = TemplateSemanticIR.model_validate(request.semantic_ir)
+        except Exception as exc:
+            raise ProfileError(f"语义编译结果格式无效: {exc}") from exc
+        semantic_bundle = build_template_fact_bundle(raw_source)
+        semantic_errors = validate_ir_grounding(semantic_ir, semantic_bundle)
+        if semantic_errors:
+            raise ProfileError("语义编译结果接地校验失败: " + "; ".join(semantic_errors[:5]))
+        semantic_cover_slots = resolve_semantic_cover_slots(semantic_ir, semantic_bundle)
+        semantic_instruction_removals = resolve_semantic_instruction_removals(semantic_ir, semantic_bundle)
+        semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
+        semantic_caption_policy = semantic_ir.object_policies.caption_policy.model_dump(mode="json")
+        known_conflict_codes = {c.code for c in semantic_ir.conflicts_for_teacher}
+        conflicts_by_code = {c.code: c for c in semantic_ir.conflicts_for_teacher}
+    else:
+        known_conflict_codes = set()
+    if request.resolved_conflicts:
+        invalid_codes = sorted(
+            code for code in request.resolved_conflicts
+            if not code or not code.strip() or code not in known_conflict_codes
+        )
+        if invalid_codes:
+            raise ProfileError("冲突确认项引用未知或已过期的冲突编码：" + "、".join(invalid_codes))
     spec = extract_writing_specification(source_path)
     if request.expected_specification_sha256 != spec.specification_sha256:
         raise ProfileError("规范候选已变化，请重新读取后确认")
     rules = {r.id: r for r in spec.rules}
     if set(request.overrides) - set(rules):
         raise ProfileError("覆盖项引用未知或过期的规则")
-    from app.services.digit_font_rules import review_digit_font_rules
-    digit_candidates = review_digit_font_rules(spec)
+    from app.services.digit_font_rules import DIGIT_FONT, review_digit_font_rules
+    digit_candidates = review_digit_font_rules(spec, semantic_rule=semantic_digit_rule)
     if len(digit_candidates) > 1:
         raise ProfileError("模板含多个数字字体要求，请先澄清规则来源")
     candidate_ids = {item["rule_id"] for item in digit_candidates}
@@ -553,6 +690,10 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     body = root.find(qn("w:body"))
     if body is None:
         raise ProfileError("母版没有可填充正文")
+    from app.services.sample_placeholders import detect_sample_placeholder_candidates, validate_sample_placeholder_removals
+    sample_placeholder_candidates = detect_sample_placeholder_candidates(source)
+    confirmed_sample_placeholder_removals = validate_sample_placeholder_removals(
+        sample_placeholder_candidates, request.confirmed_sample_placeholder_ids)
     children = list(body)
     source_nodes = {n.path: n for n in spec.nodes if n.part == "word/document.xml"}
     cover_table_regions = {n.region for n in spec.nodes if n.role == "table_text" and n.details.get("in_cover")}
@@ -573,8 +714,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         else:
             candidate.sections.append(slot)
         existing.add(evidence.role)
-    # Structure edits require a fresh mapping and therefore a new published version.
-    candidate.allow_structure_edit = False
+    # chapter_policy below decides allow_structure_edit once headings are known.
     prose = [n for n in spec.nodes if n.role == "body" and len(n.text.strip()) >= 80]
     body_properties = _majority(
         prose or [n for n in spec.nodes if n.role == "body" and n.text.strip()],
@@ -770,6 +910,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         raise ProfileError("模板需要至少一个明确的正文或表单区域")
     if set(request.inline_label_overrides) - {h["key"] for h in headings if h["inline"]}:
         raise ProfileError("关键词标签无法绑定到已识别区域")
+    chapter_policy = _compile_chapter_policy(headings, request, automatic_headings)
+    candidate.allow_structure_edit = chapter_policy["mode"] == "dynamic_archetype"
     # Resolve cover values without asking users to add programming placeholders.
     fields = []
     mapped_targets: dict[str, str] = {}
@@ -857,6 +999,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     profile = {"compiler_version": PROFILE_VERSION, "inline_content_format_version": "source-content-runs/1",
                "control_appearance":"hidden", "source_sha256": spec.source_sha256,
                "preserve_manuscript_structure": request.preserve_manuscript_structure,
+               "chapter_policy": chapter_policy,
                "specification_sha256": spec.specification_sha256, "confirmed_by": actor,
                "confirmed_at": datetime.now(timezone.utc).isoformat(), "headings": headings, "fields": fields,
                "cover_table_overrides": _cover_table_overrides(spec, request.overrides),
@@ -874,7 +1017,23 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                "content_requirements": content_rules["review_requirements"],
                "new_object_policy": {"images": "fit_page_preserve_ratio", "tables": "fit_page_repeat_header",
                                      "origin": "explicitly_confirmed_layout_defaults"},
-               "body_properties": body_properties, "template_basis_sha256": digest(execution_basis(candidate))}
+               "body_properties": body_properties, "template_basis_sha256": digest(execution_basis(candidate)),
+               "sample_placeholder_removals": confirmed_sample_placeholder_removals,
+               "semantic_cover_slots": semantic_cover_slots,
+               "semantic_instruction_removals": semantic_instruction_removals}
+    # Phase P1-4a fix: a teacher's use_spec decision on the digit/Latin font
+    # conflict must actually drive the compiled profile, not just get stored.
+    # Only fills in when nothing else already set a rule -- an explicit
+    # confirmed_digit_font_rule_ids choice still wins.
+    if request.resolved_conflicts.get("digit_latin_font_mismatch") == "use_spec" and not profile["digit_font_rule"]:
+        spec_digit_conflict = conflicts_by_code.get("digit_latin_font_mismatch")
+        profile["digit_font_rule"] = {
+            "rule_id": "spec_conflict:digit_latin_font_mismatch",
+            "source_text": spec_digit_conflict.spec_evidence if spec_digit_conflict else "",
+            "source_node_ids": list(spec_digit_conflict.node_ids) if spec_digit_conflict else [],
+            "source_path": "", "source_part": "word/document.xml",
+            "font": DIGIT_FONT, "origin": "spec_conflict_resolution",
+        }
     # Freeze mapped headings and the source TOC region. The Office worker
     # rebuilds its rows from the refreshed document instead of patching old runs.
     from app.services.office_layout import heading_matches
@@ -897,21 +1056,57 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         instructions.extend(node.get(qn("w:instr"), "") for node in paragraph.findall(".//"+qn("w:fldSimple")))
         if any(re.match(r"^\s*TOC(?:\s|$)", instruction, re.I) for instruction in instructions):
             toc_field_paragraphs.append(paragraph)
-    if any(n.role == "toc_entry" for n in spec.nodes) and not toc_field_paragraphs:
-        raise ProfileError("检测到静态目录但没有 Word 目录域，无法可靠刷新页码；请先在 Word 中插入自动目录")
-    toc_active = bool(toc_field_paragraphs)
+    static_toc_entry_nodes = [n for n in spec.nodes if n.part == "word/document.xml" and n.role == "toc_entry"]
+    toc_mode = "none"
+    primary_field_paragraphs = toc_field_paragraphs
+    secondary_toc_lists: list[dict] = []
     if len(toc_field_paragraphs) > 1:
-        raise ProfileError("模板包含多个目录域，当前版本要求一个主目录域")
+        kinds = [_toc_field_kind(p) for p in toc_field_paragraphs]
+        primaries = [p for p, kind in zip(toc_field_paragraphs, kinds) if kind == "primary"]
+        secondaries = [p for p, kind in zip(toc_field_paragraphs, kinds) if kind == "secondary"]
+        if len(primaries) == 1 and len(secondaries) == len(toc_field_paragraphs) - 1:
+            primary_field_paragraphs = primaries
+            secondary_toc_lists = [{"heading": norm(_nearest_preceding_heading_text(p)),
+                                     "paragraph_path": p.getroottree().getpath(p)} for p in secondaries]
+        else:
+            raise ProfileError("模板包含多个目录域，当前版本要求一个主目录域")
+    toc_active = bool(primary_field_paragraphs)
+    static_upgrade_attempt = False
+    toc_anchor = primary_field_paragraphs[0] if primary_field_paragraphs else None
+    if toc_active:
+        toc_mode = "word_field"
+    elif static_toc_entry_nodes:
+        # Phase P1-4b fix: a static (non-field) typed TOC must be rebuilt
+        # into a managed Word TOC field, or rejected fail-closed -- it must
+        # never be carried into a student export unchanged (stale entries /
+        # stale page numbers). Reuse the exact same contiguous-range and
+        # anchor-parent checks the live-field path already enforces below,
+        # anchored on the first typed TOC row instead of a field paragraph.
+        ordered_static_entries = sorted(
+            (n for n in static_toc_entry_nodes if n.path in source_order),
+            key=lambda n: source_order[n.path],
+        )
+        if not ordered_static_entries:
+            raise ProfileError("静态目录条目无法定位到正文，无法自动升级为动态目录域")
+        static_anchor_matches = root.xpath(ordered_static_entries[0].path, namespaces=ns)
+        if not static_anchor_matches:
+            raise ProfileError("静态目录条目无法定位到正文，无法自动升级为动态目录域")
+        toc_anchor = static_anchor_matches[0]
+        toc_active = True
+        toc_mode = "static_upgrade"
+        static_upgrade_attempt = True
     toc_range_paths = []
     toc_container_path = ""
     entry_order = source_order
     if toc_active:
         from app.services.office_layout import _accepted_toc_anchor_parent
-        anchor = toc_field_paragraphs[0]
+        anchor = toc_anchor
         parent = anchor.getparent()
         # Direct body paragraphs stay on the original index. A Word automatic
         # directory is the only extra container: its rows live in w:sdtContent.
         if not _accepted_toc_anchor_parent(parent, body):
+            if static_upgrade_attempt:
+                raise ProfileError("静态目录无法自动升级为动态目录域：目录区域必须位于正文主流程，当前模板结构暂不支持")
             raise ProfileError("目录域必须位于正文主流程，当前模板结构暂不支持")
         if parent is body:
             container_children = children
@@ -987,6 +1182,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             entry["style_id"] = toc_style_by_level[expected_level]
     profile["toc_entries"] = toc_entries
     profile["toc_active"] = toc_active
+    profile["toc_mode"] = toc_mode
+    profile["secondary_toc_lists"] = secondary_toc_lists
     profile["toc_style_ids"] = toc_style_ids
     profile["toc_style_by_level"] = toc_style_by_level
     profile["toc_font_requirements"] = sorted(toc_font_requirements)
@@ -1020,11 +1217,22 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         raise ProfileError("母版正文图片存在不同对齐方式，请先明确统一图版规则")
     profile["image_alignment"] = image_alignments[0] if image_alignments else "center"
     from docx import Document
-    from app.services.table_borders import template_table_borders
+    from app.services.table_borders import default_table_borders, template_table_borders
     try:
         profile["table_borders"] = template_table_borders(Document(source_path))
     except ValueError as exc:
         raise ProfileError(str(exc)) from exc
+    # Phase P1-4a fix: use_spec on the table-border conflict must actually
+    # switch the compiled policy to three-line, not just get recorded.
+    if request.resolved_conflicts.get("table_border_style_mismatch") == "use_spec":
+        measured = profile["table_borders"]
+        if isinstance(measured, dict) and measured.get("policy") == "three_line":
+            weight = measured["outer"]
+        elif isinstance(measured, dict) and "top" in measured and measured["top"].get("style") not in (None, "nil", "none"):
+            weight = measured["top"]
+        else:
+            weight = default_table_borders()["top"]
+        profile["table_borders"] = {"policy": "three_line", "outer": weight, "inner": weight}
     object_style_keys = {"figure_caption": "figure_caption", "table_caption": "table_caption", "table_text": "table_cell"}
     profile["object_properties"] = {}
     header_cell_prefixes = _table_header_cell_prefixes(spec)
@@ -1048,6 +1256,31 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     if set(request.overrides) - applied_rule_ids:
         ignored = [rules[item].property for item in sorted(set(request.overrides) - applied_rule_ids)]
         raise ProfileError("格式覆盖无法绑定到已识别区域：" + "、".join(ignored))
+    from app.services.caption_numbering import resolve_caption_policy
+    caption_specimen_texts = [n.text for n in spec.nodes if n.role in ("figure_caption", "table_caption")
+                              and n.part == "word/document.xml" and not n.details.get("in_cover") and n.text.strip()]
+    # Phase P1-4a fix: a teacher's use_spec/use_master decision on the
+    # caption-numbering conflict must actually drive the resolved pattern.
+    semantic_figure_pattern = (semantic_caption_policy or {}).get("figure_pattern", "")
+    semantic_table_pattern = (semantic_caption_policy or {}).get("table_pattern", "")
+    caption_conflict_resolution = request.resolved_conflicts.get("caption_numbering_pattern_mismatch")
+    if caption_conflict_resolution == "use_master":
+        semantic_figure_pattern = semantic_table_pattern = ""
+    elif caption_conflict_resolution == "use_spec":
+        from app.services.template_dual_source import _CAPTION_NUMBERING_RE
+        spec_caption_conflict = conflicts_by_code.get("caption_numbering_pattern_mismatch")
+        spec_match = _CAPTION_NUMBERING_RE.search((spec_caption_conflict.spec_evidence or "") if spec_caption_conflict else "")
+        if not spec_match:
+            raise ProfileError("规范图表编号冲突缺少可解析的规范证据，无法采用规范格式")
+        spec_separator = spec_match.group(2)
+        semantic_figure_pattern = f"图 {{chapter}}{spec_separator}{{index}}"
+        semantic_table_pattern = f"表 {{chapter}}{spec_separator}{{index}}"
+    profile["caption_policy"] = resolve_caption_policy(
+        request.caption_policy,
+        semantic_figure_pattern,
+        semantic_table_pattern,
+        caption_specimen_texts,
+    )
     from app.services.page_number_policy import compile_page_number_policy
     with zipfile.ZipFile(io.BytesIO(source)) as archive:
         profile["body_page_number_policy"] = compile_page_number_policy(
@@ -1062,20 +1295,48 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             "source": {"kind": "explicit_template_confirmation", "source_sha256": spec.source_sha256,
                        "specification_sha256": spec.specification_sha256},
         }
+    # Bind the teacher's spec-vs-master decisions to the exact conflict set
+    # they were shown, so a later replay cannot silently swap in a different
+    # conflict list under the same resolution values.
+    profile["resolved_spec_conflicts"] = dict(request.resolved_conflicts)
+    _conflict_effects = {
+        "table_border_style_mismatch": ("applied_three_line_table_borders", "kept_master_table_borders"),
+        "caption_numbering_pattern_mismatch": ("applied_spec_caption_pattern", "kept_master_caption_pattern"),
+        "digit_latin_font_mismatch": ("applied_spec_digit_font_rule", "kept_master_digit_font_rule"),
+    }
+    applied_conflict_resolutions = {}
+    for code, decision in request.resolved_conflicts.items():
+        use_spec_effect, use_master_effect = _conflict_effects.get(code, (None, None))
+        if decision == "use_spec":
+            effect = use_spec_effect or "acknowledged_no_automatic_application"
+        elif decision == "use_master":
+            effect = use_master_effect or "acknowledged_no_automatic_application"
+        else:
+            effect = "acknowledged_no_override"
+        applied_conflict_resolutions[code] = {"decision": decision, "effect": effect}
+    profile["applied_conflict_resolutions"] = applied_conflict_resolutions
+    profile["spec_source_sha256"] = digest(sorted(known_conflict_codes)) if known_conflict_codes else ""
     profile["protected_document_sha256"] = freeze_protected_structure(root, profile)
     candidate.source_execution = sign_profile(profile)
     return candidate
 
 
-def freeze_protected_structure(root, profile):
-    """Freeze fixed structure independently of all later student content."""
+def freeze_protected_structure(root, profile, *, effective_headings=None, structure_edited=False):
+    """Freeze fixed structure independently of all later student content.
+
+    When ``structure_edited`` is True, this recomputes the expected static
+    skeleton for the project's effective (renamed/added/removed) body
+    chapters instead of the frozen no-edit digest, so the checker can verify
+    the renderer applied exactly the same archetype-based structure.
+    """
     from app.services.master_docx_renderer import apply_page_layout, prepare_source, page_box
     root = copy.deepcopy(root)
     apply_page_layout(root, profile.get("policy_layout_overrides"))
     for heading in profile["headings"]:
         heading["page_box_cm"] = list(page_box(root,heading["index"]))
-    prepared = prepare_source(copy.deepcopy(root),profile)
-    for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]/w:sdtContent",namespaces=NS):
+    prepared = prepare_source(copy.deepcopy(root),profile,
+                               effective_headings=effective_headings, structure_edited=structure_edited)
+    for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",namespaces=NS):
         for node in list(content):
             content.remove(node)
     if profile.get("toc_active"):
@@ -1133,3 +1394,67 @@ def paper_from_definition(template_id: str, version: str, definition) -> PaperTe
                          meta_fields=[MetaField(key=f["key"],label=f["label"],required=f.get("required",True)) for f in raw.get("fields",[]) if f.get("location","metadata")=="metadata"],
                          page_layout=raw.get("page_layout",{}),allow_structure_edit=raw.get("allow_structure_edit",True),
                          source_execution=raw.get("extensions",{}).get("source_execution",{}))
+
+
+def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool]:
+    """Return the (headings, structure_edited) pair the renderer and checker
+    must both use for this project under profile's chapter_policy.
+
+    word-master/6, an explicit "fixed" policy, or a project whose sections
+    still match profile["headings"] identically all take the exact existing
+    byte-identical fixed path.
+    """
+    headings = profile.get("headings", [])
+    policy = profile.get("chapter_policy") or {"mode": "fixed"}
+    project_sections = list(getattr(project, "sections", []) or [])
+
+    def kind_of(section):
+        value = section.type
+        return value.value if hasattr(value, "value") else value
+
+    comparable = [h for h in headings if h["kind"] != "toc"]
+
+    def project_matches_profile():
+        if len(project_sections) != len(comparable):
+            return False
+        return all(s.key == h["key"] and kind_of(s) == h["kind"] and s.title == h["title"]
+                   for s, h in zip(project_sections, comparable))
+
+    if policy.get("mode") != "dynamic_archetype" or project_matches_profile():
+        return headings, False
+
+    body_entries = [h for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    if not body_entries:
+        return headings, False
+    low = min(h["index"] for h in body_entries)
+    high = max(h["index"] for h in body_entries)
+    front = [h for h in headings if h["kind"] not in _BODY_HEADING_KINDS and h["index"] < low]
+    back = [h for h in headings if h["kind"] not in _BODY_HEADING_KINDS and h["index"] > high]
+    expected_fixed = [h for h in front + back if h["kind"] != "toc"]
+    project_fixed = [s for s in project_sections if kind_of(s) not in _BODY_HEADING_KINDS]
+    if (len(project_fixed) != len(expected_fixed)
+            or any(s.key != h["key"] or s.title != h["title"] for s, h in zip(project_fixed, expected_fixed))):
+        raise ProfileError("固定的前置/后置章节与母版不一致，无法确定动态章节边界")
+
+    archetypes = policy.get("archetypes", {})
+    dynamic = []
+    for section in project_sections:
+        kind = kind_of(section)
+        if kind not in _BODY_HEADING_KINDS:
+            continue
+        archetype = archetypes.get(kind)
+        if archetype is None:
+            raise ProfileError(f"母版缺少 {kind} 级标题样式，无法套用：{section.title}")
+        sample = next((h for h in headings if h["key"] == archetype.get("sample_key")), None)
+        dynamic.append({
+            "key": section.key, "kind": kind, "title": section.title, "inline": False,
+            "display_label": section.title,
+            "properties": archetype["properties"], "title_properties": archetype["title_properties"],
+            "separator_properties": archetype["separator_properties"],
+            "title_overridden": False, "title_style_id": archetype["title_style_id"],
+            "title_style_source_node_id": "", "separator": "：",
+            "bookmark_name": "PGH" + hashlib.sha256(section.key.encode()).hexdigest()[:16],
+            "page_box_cm": sample.get("page_box_cm") if sample else None,
+            "index": None, "archetype_kind": kind, "numbering": archetype.get("numbering", {}),
+        })
+    return front + dynamic + back, True

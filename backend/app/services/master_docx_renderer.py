@@ -22,7 +22,10 @@ from app.services.docx_smartart import append_inline_smartart, diagram_token
 from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, apply_digit_font
 from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
 from app.services.references import ReferenceInlineMappingError, reference_block_text, reference_inline_runs, reference_number_for
-from app.services.source_template_profile import ProfileError, verify_profile, commentless_source, package_manifest, digest, _heading_instruction
+from app.services.source_template_profile import (
+    ProfileError, verify_profile, commentless_source, package_manifest, digest, _heading_instruction,
+    resolve_effective_headings, _BODY_HEADING_KINDS,
+)
 
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -203,8 +206,10 @@ def text_paragraph(text: str, properties: dict):
     return paragraph
 
 
-def caption_paragraph(prefix, caption, properties, one_character):
-    if not one_character or not caption:
+def caption_paragraph(prefix, caption, properties, gap="space"):
+    if gap == "none" or not caption:
+        return text_paragraph(f"{prefix}{caption}".rstrip(), properties)
+    if gap != "one_character":
         return text_paragraph(f"{prefix} {caption}".rstrip(), properties)
     from app.core.export.caption_format import set_one_character_gap_width
     paragraph = text_paragraph(prefix, properties)
@@ -297,7 +302,7 @@ def control(tag: str, nodes):
     return sdt
 
 
-def add_block_bookmarks(root, project, profile):
+def add_block_bookmarks(root, project, profile, effective_headings):
     """Place zero-width anchors on each block boundary and its caption."""
     blocks = [block for section in project.sections for block in section.paragraphs]
     if len({block.id for block in blocks}) != len(blocks):
@@ -308,7 +313,7 @@ def add_block_bookmarks(root, project, profile):
         ".//w:bookmarkStart | .//w:bookmarkEnd", namespaces=NS
     ) if (item.get(qn("w:id")) or "").isdigit()]
     next_id = max(ids + [-1]) + 1
-    headings = {heading["key"]: heading for heading in profile["headings"]}
+    headings = {heading["key"]: heading for heading in effective_headings}
     controls = {}
     for content in root.xpath(".//w:sdt[w:sdtPr/w:tag]/w:sdtContent", namespaces=NS):
         tag = content.getparent().find(f"{qn('w:sdtPr')}/{qn('w:tag')}").get(qn("w:val"), "")
@@ -375,7 +380,93 @@ def _clear_instructional_ppr_red(paragraph):
         properties.remove(run_properties)
 
 
-def prepare_source(root, profile, meta=None):
+def _clone_archetype_title_paragraph(sample_node, title, title_properties, numbering_automatic):
+    """Clone a frozen archetype heading paragraph for a dynamic body chapter."""
+    paragraph = text_paragraph(title, title_properties)
+    source_properties = sample_node.find(qn("w:pPr"))
+    if source_properties is not None:
+        properties = copy.deepcopy(source_properties)
+        for node in list(properties):
+            if node.tag == qn("w:sectPr"):
+                properties.remove(node)
+            elif node.tag == qn("w:numPr") and not numbering_automatic:
+                properties.remove(node)
+        paragraph.remove(paragraph.find(qn("w:pPr")))
+        paragraph.insert(0, properties)
+        apply_properties(paragraph, title_properties)
+    return paragraph
+
+
+def _place_dynamic_body_headings(body, profile, headings):
+    """Splice cloned archetype titles into place for an edited chapter structure.
+
+    Removes the master's own sample body span (titles and example content)
+    and inserts one cloned title paragraph per effective body heading, then
+    assigns every heading's "index" in `headings` so the unmodified
+    per-heading loop below can run exactly as it does for a frozen profile.
+    """
+    original = list(body)
+    fixed_headings = profile["headings"]
+    body_entries = [h for h in fixed_headings if h["kind"] in _BODY_HEADING_KINDS]
+    if not body_entries:
+        return
+    low = min(h["index"] for h in body_entries)
+    high = max(h["index"] for h in body_entries)
+    span = original[low:high + 1]
+    for node in span:
+        if node.tag == qn("w:sectPr") or node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
+            raise ProfileError("动态章节范围内存在分节符，暂不支持编辑章节结构")
+    archetypes = (profile.get("chapter_policy") or {}).get("archetypes", {})
+    insert_at = body.index(span[0]) if span else low
+    for node in span:
+        body.remove(node)
+    dynamic = [h for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    for offset, heading in enumerate(dynamic):
+        archetype = archetypes[heading["kind"]]
+        sample_heading = next(h for h in fixed_headings if h["key"] == archetype["sample_key"])
+        sample_node = original[sample_heading["index"]]
+        numbering_automatic = bool((archetype.get("numbering") or {}).get("automatic"))
+        paragraph = _clone_archetype_title_paragraph(
+            sample_node, heading["title"], heading["title_properties"], numbering_automatic)
+        body.insert(insert_at + offset, paragraph)
+        heading["index"] = insert_at + offset
+    delta = len(dynamic) - len(span)
+    for position, heading in enumerate(headings):
+        if heading["kind"] not in _BODY_HEADING_KINDS and heading.get("index", -1) > high:
+            headings[position] = {**heading, "index": heading["index"] + delta}
+
+
+def _apply_semantic_cover_slots(root, ns, profile, meta):
+    """Fill grounded ``semantic_cover_slots`` (word-master/7) alongside the
+    existing rule-based ``fields``; a template with none behaves identically.
+    """
+    for slot in profile.get("semantic_cover_slots", []):
+        matches = root.xpath(slot["location"], namespaces=ns)
+        if len(matches) != 1:
+            if slot.get("required"):
+                raise ProfileError("语义封面字段映射已失效")
+            continue
+        node = matches[0]
+        if slot["fill_mode"] == "cell_replace" and node.tag == qn("w:tc"):
+            paragraphs = node.findall(qn("w:p"))
+            if not paragraphs:
+                continue
+            paragraph = paragraphs[0]
+            for extra in paragraphs[1:]:
+                node.remove(extra)
+        elif node.tag == qn("w:p"):
+            paragraph = node
+        else:
+            continue
+        for child in list(paragraph):
+            if child.tag != qn("w:pPr"):
+                paragraph.remove(child)
+        value = "" if meta is None else str(meta.get(slot["field_key"], ""))
+        content = text_paragraph(value, {})
+        paragraph.append(control("pg-semantic-field:" + slot["field_key"], list(content)[1:]))
+
+
+def prepare_source(root, profile, meta=None, *, effective_headings=None, structure_edited=False):
     """Apply the approved editable boundaries; all other source nodes stay in order."""
     apply_page_layout(root, profile.get("policy_layout_overrides"))
     body = root.find(qn("w:body"))
@@ -388,7 +479,16 @@ def prepare_source(root, profile, meta=None):
         apply_properties(matches[0], override["properties"])
     targets = [(field, root.xpath(field["path"], namespaces=ns)) for field in profile["fields"]]
     removals = [node for path in profile["removals"] for node in root.xpath(path, namespaces=ns)]
+    removals += [
+        node for removal in profile.get("semantic_instruction_removals", [])
+        if removal.get("part", "word/document.xml") == "word/document.xml"
+        for node in root.xpath(removal["location"], namespaces=ns)
+    ]
     toc_range = [node for path in profile.get("toc_range_paths", []) for node in root.xpath(path, namespaces=ns)]
+    # Resolved against the pristine tree above; strip before any later
+    # mutation (TOC rebuild, field fill, bookmarks) can shift positions.
+    from app.services.sample_placeholders import strip_confirmed_sample_placeholders
+    strip_confirmed_sample_placeholders(root, profile.get("sample_placeholder_removals") or [])
     toc_active = profile.get("toc_active", False)
     if toc_active and toc_range:
         parents = {node.getparent().getroottree().getpath(node.getparent()): node.getparent() for node in toc_range}
@@ -465,7 +565,11 @@ def prepare_source(root, profile, meta=None):
         value = "" if meta is None else str(meta.get(field["key"], ""))
         content = text_paragraph(value, field["properties"])
         paragraph.append(control("pg-field:" + field["key"], list(content)[1:]))
-    headings = profile["headings"]
+    _apply_semantic_cover_slots(root, ns, profile, meta)
+    headings = profile["headings"] if effective_headings is None else effective_headings
+    if structure_edited:
+        _place_dynamic_body_headings(body, profile, headings)
+        original = list(body)
     if profile.get("toc_active"):
         toc_levels={entry["target_key"]:entry["level"] for entry in profile.get("toc_entries",[])}
         for heading in headings:
@@ -590,19 +694,21 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     source = commentless_source(source)
     if digest(package_manifest(source)) != profile["prepared_source_manifest_sha256"]:
         raise ProfileError("批注清理后的母版与已确认版本不一致，请重新确认")
+    headings, structure_edited = resolve_effective_headings(profile, project)
     sections = {s.key: s for s in project.sections}
-    expected = [h["key"] for h in profile["headings"] if h["kind"] != "toc"]
+    expected = [h["key"] for h in headings if h["kind"] != "toc"]
     if len(sections) != len(project.sections) or set(sections) != set(expected):
         raise ProfileError("项目章节与已确认母版不一致，请恢复冻结的章节结构")
-    if any(sections[h["key"]].title!=h["title"] or sections[h["key"]].type!=h["kind"] for h in profile["headings"] if h["kind"]!="toc"):
+    if any(sections[h["key"]].title!=h["title"] or sections[h["key"]].type!=h["kind"] for h in headings if h["kind"]!="toc"):
         raise ProfileError("项目的章节标题或类型与冻结母版不一致")
     if profile.get("manuscript_headings_sha256") and digest([(s.type, s.title) for s in project.sections
             if s.type in {"heading1", "heading2", "heading3"}]) != profile["manuscript_headings_sha256"]:
         raise ProfileError("项目章节顺序与导入论文不一致，请重新预览导入")
     with zipfile.ZipFile(io.BytesIO(source)) as zf:
         source_root = load_part(zf, "word/document.xml")
-        boxes = {h["key"]: h["page_box_cm"] for h in profile["headings"]}
-        root = prepare_source(source_root, profile, project.meta)
+        boxes = {h["key"]: h["page_box_cm"] for h in headings}
+        root = prepare_source(source_root, profile, project.meta,
+                               effective_headings=headings, structure_edited=structure_edited)
         parts = {name: zf.read(name) for name in zf.namelist()}
     # Character indents in Word use a paragraph style's base font size.
     # Use a source-default-derived style per frozen region size, and apply it
@@ -614,7 +720,7 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                 and item.get(qn("w:default"), "").lower() in {"1", "true", "on"}]
     baseline_styles = {}
     source_style_ids = {item.get(qn("w:styleId")) for item in styles.findall(qn("w:style"))}
-    for heading in profile["headings"]:
+    for heading in headings:
         properties = heading.get("properties", {})
         indents = (properties.get("paragraph.indent.first_line", {}),
                    properties.get("paragraph.indent.hanging", {}))
@@ -649,12 +755,12 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     content_types = etree.fromstring(parts["[Content_Types].xml"])
     blocks = []
     chapter = figure = table_number = 0
-    measured_headings = [h for h in profile["headings"] if h["kind"] != "toc"]
+    measured_headings = [h for h in headings if h["kind"] != "toc"]
     blank_keep_blocks = set()
     for index, item in enumerate(measured_headings):
         following = measured_headings[index + 1] if index + 1 < len(measured_headings) else None
         blank_keep_blocks.update(leading_blank_heading_blocks(item, sections[item["key"]], following))
-    for heading in profile["headings"]:
+    for heading in headings:
         if heading["kind"] == "toc":
             continue
         if heading["kind"] == "heading1":
@@ -727,25 +833,30 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                                      "paragraph.indent.left": {"value":0,"unit":"pt"},
                                      "paragraph.indent.right": {"value":0,"unit":"pt"}, "paragraph.keep_next": True})
                 nodes.append(copy.deepcopy(p))
-                caption = re.sub(r"^图\s*\d+(?:[.\-]\d+)*\s*", "", block.image.caption).strip()
-                one_character = profile.get("caption_number_title_gap", {}).get("figure_caption") == "one_character"
-                nodes.append(caption_paragraph(f"图 {chapter}.{figure}", caption, {**{k:v for k,v in profile["object_properties"]["figure_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["figure_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_lines":True}, one_character))
+                from app.services.caption_numbering import format_figure_caption, resolve_caption_gap, strip_figure_caption_prefix
+                caption = strip_figure_caption_prefix(block.image.caption)
+                caption_gap = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("figure_caption"))
+                caption_prefix = format_figure_caption(profile.get("caption_policy"), chapter, figure)
+                nodes.append(caption_paragraph(caption_prefix, caption, {**{k:v for k,v in profile["object_properties"]["figure_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["figure_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_lines":True}, caption_gap))
             elif block.type == BlockType.TABLE and block.table:
                 table_number += 1
                 data = block.table
                 if data.rows < 1 or data.cols < 1 or len(data.cells) != data.rows or any(len(row) != data.cols for row in data.cells):
                     raise ProfileError("表格行列与单元格数据不一致")
-                caption = re.sub(r"^表\s*\d+(?:[.\-]\d+)*\s*", "", data.caption).strip()
-                one_character = profile.get("caption_number_title_gap", {}).get("table_caption") == "one_character"
-                nodes.append(caption_paragraph(f"表 {chapter}.{table_number}", caption, {**{k:v for k,v in profile["object_properties"]["table_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["table_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_next":True,"paragraph.keep_lines":True}, one_character))
+                from app.services.caption_numbering import format_table_caption, resolve_caption_gap, strip_table_caption_prefix
+                caption = strip_table_caption_prefix(data.caption)
+                caption_gap = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("table_caption"))
+                caption_prefix = format_table_caption(profile.get("caption_policy"), chapter, table_number)
+                nodes.append(caption_paragraph(caption_prefix, caption, {**{k:v for k,v in profile["object_properties"]["table_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["table_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_next":True,"paragraph.keep_lines":True}, caption_gap))
                 table = scratch.add_table(rows=data.rows, cols=data.cols)
                 table.autofit = False
                 child(table._tbl.tblPr, "w:jc", val="center")
-                from app.services.table_borders import EDGES, default_table_borders
+                from app.services.table_borders import EDGES, apply_three_line_table_borders, borderless_table_borders, default_table_borders
                 edges = profile.get("table_borders") or (data.borders.model_dump() if data.borders else None) or default_table_borders()
+                three_line = isinstance(edges, dict) and edges.get("policy") == "three_line"
                 borders = child(table._tbl.tblPr, "w:tblBorders")
                 for edge in EDGES:
-                    rule = edges[edge]
+                    rule = borderless_table_borders()[edge] if three_line else edges[edge]
                     child(borders, "w:" + edge, val=rule["style"], color=rule["color"], sz=rule["size"], space=rule["space"])
                 total = round(width*567)
                 child(table._tbl.tblPr, "w:tblW", w=total, type="dxa")
@@ -761,6 +872,8 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                         child(cell._tc.get_or_add_tcPr(), "w:tcW", w=round(total/data.cols), type="dxa")
                         for p in cell._tc.findall(qn("w:p")):
                             apply_properties(p,{**profile["object_properties"]["table_text"],"paragraph.indent.first_line":{"value":0,"unit":"character"}})
+                if three_line:
+                    apply_three_line_table_borders(table, edges)
                 nodes.append(copy.deepcopy(table._tbl))
             elif block.type == BlockType.EQUATION and block.equation:
                 from app.services.docx_anchors import _safe_omml
@@ -788,7 +901,7 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
             tagged = control("pg-block:"+block.id, nodes)
             region.append(tagged)
             blocks.extend(nodes)
-    add_block_bookmarks(root, project, profile)
+    add_block_bookmarks(root, project, profile, headings)
     make_generated_content_visible(root)
     # The scratch document only supplies new images; existing source relationships remain untouched.
     buffer = io.BytesIO(); scratch.save(buffer)
@@ -847,6 +960,5 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     with zipfile.ZipFile(out_path,"w",zipfile.ZIP_DEFLATED) as output:
         for name, payload in parts.items():
             output.writestr(name,payload)
-    if profile.get("toc_active"):
-        from app.services.office_layout import refresh_master_layout
-        refresh_master_layout(Path(out_path), project, profile)
+    from app.services.office_layout import refresh_master_layout
+    refresh_master_layout(Path(out_path), project, profile)

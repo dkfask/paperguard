@@ -22,7 +22,7 @@ def is_digit_font_instruction(text: str) -> bool:
     return compact.rstrip(".。") == _RULE_TEXT
 
 
-def review_digit_font_rules(specification) -> list[dict]:
+def review_digit_font_rules(specification, *, semantic_rule: dict | None = None) -> list[dict]:
     candidates = []
     nodes = {node.node_id: node for node in specification.nodes}
     for rule in specification.rules:
@@ -34,6 +34,16 @@ def review_digit_font_rules(specification) -> list[dict]:
                            "source_node_ids": list(rule.evidence_node_ids),
                            "source_path": node.path if node else "", "source_part": node.part if node else "",
                            "font": DIGIT_FONT})
+    # Grounded LLM-surfaced candidate (word-master/7): only added when a
+    # literal 1101-style instruction did not already cover the same evidence.
+    if semantic_rule and semantic_rule.get("enabled") and semantic_rule.get("evidence_node_id"):
+        evidence_id = semantic_rule["evidence_node_id"]
+        if not any(evidence_id in item["source_node_ids"] for item in candidates):
+            candidates.append({
+                "rule_id": f"semantic:{evidence_id}", "source_text": semantic_rule.get("evidence_text", ""),
+                "source_node_ids": [evidence_id], "source_path": "", "source_part": "word/document.xml",
+                "font": semantic_rule.get("target_font") or DIGIT_FONT, "origin": "semantic_ir",
+            })
     return candidates
 
 

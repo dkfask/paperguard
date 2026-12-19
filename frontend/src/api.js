@@ -1348,16 +1348,17 @@ export async function unbindTeacherStudent(studentId) {
 
 // ---------- 通用文档项目 ----------
 
-async function postDocumentCandidate(path, file, fallback) {
+async function postDocumentCandidate(path, file, fallback, specFile = null) {
   const form = new FormData()
   form.append('file', file, file.name)
+  if (specFile) form.append('spec_file', specFile, specFile.name)
   const resp = await api(`${API_BASE}${path}`, { method: 'POST', body: form })
   if (!resp.ok) throw await responseError(resp, fallback)
   return resp.json()
 }
 
-export async function parseDocumentTemplate(file) {
-  return postDocumentCandidate('/templates/parse', file, '解析 Word 模板失败')
+export async function parseDocumentTemplate(file, specFile = null) {
+  return postDocumentCandidate('/templates/parse', file, '解析 Word 模板失败', specFile)
 }
 
 export async function getDocumentTemplateCandidates() {

@@ -21,7 +21,13 @@ from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, numbering_f
 from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
 from app.services.references import (ReferenceInlineMappingError, reference_block_text, reference_inline_runs,
                                      reference_number_for, uses_sequential_reference_numbering)
-from app.services.source_template_profile import verify_profile, digest, commentless_source, package_manifest
+from app.services.source_template_profile import (
+    verify_profile, digest, commentless_source, package_manifest, resolve_effective_headings,
+)
+from app.services.caption_numbering import (
+    format_figure_caption, format_table_caption, gap_character, resolve_caption_gap,
+    strip_figure_caption_prefix, strip_table_caption_prefix,
+)
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -901,7 +907,7 @@ def _paragraph_property_matches(key, wanted, actual, properties, expected, layer
     return zero(wanted) and (actual is None or zero(actual))
 
 
-def _generated_indent_baselines(source_styles, output_styles, root, profile, *, word_roundtrip):
+def _generated_indent_baselines(source_styles, output_styles, root, headings, *, word_roundtrip):
     """Verify the narrowly declared base styles and every generated use."""
     if source_styles is None or output_styles is None:
         return False
@@ -910,7 +916,7 @@ def _generated_indent_baselines(source_styles, output_styles, root, profile, *, 
                 and style.get(qn("w:default"), "").lower() in {"1", "true", "on"}]
     source_ids = [style.get(qn("w:styleId")) for style in source_styles.findall(qn("w:style"))]
     expected = {}
-    for heading in profile.get("headings", []):
+    for heading in headings:
         properties = heading.get("properties", {})
         indents = (properties.get("paragraph.indent.first_line", {}),
                    properties.get("paragraph.indent.hanging", {}))
@@ -1011,7 +1017,9 @@ def _apply_master_layout_review_policy(report, verified_receipt):
     exact bytes and project.  Older receipts remain readable but lack some of
     the current evidence.  Visual equivalence in other viewers is not inferred.
     """
-    from app.services.office_layout import NATIVE_TOC_VERSION, SERVER_TOC_VERSION
+    from app.services.office_layout import (
+        NATIVE_BODY_ONLY_VERSION, NATIVE_TOC_VERSION, SERVER_BODY_ONLY_VERSION, SERVER_TOC_VERSION,
+    )
     from app.services.output_acceptance import output_report_is_acceptable
 
     checks = report.get("checks")
@@ -1023,7 +1031,13 @@ def _apply_master_layout_review_policy(report, verified_receipt):
               and verified_receipt.get("pagination_source") == "word_native"
               and verified_receipt.get("toc_preparation_source") == "word_native")
              or (verified_receipt.get("version") == SERVER_TOC_VERSION
-                 and verified_receipt.get("pagination_source") == "libreoffice_server"))
+                 and verified_receipt.get("pagination_source") == "libreoffice_server")
+             or (verified_receipt.get("version") == NATIVE_BODY_ONLY_VERSION
+                 and verified_receipt.get("pagination_source") == "word_native"
+                 and not verified_receipt.get("toc_active"))
+             or (verified_receipt.get("version") == SERVER_BODY_ONLY_VERSION
+                 and verified_receipt.get("pagination_source") == "libreoffice_server"
+                 and not verified_receipt.get("toc_active")))
         and verified_receipt.get("state_stable") is True
         and len(layout_checks) == 1 and layout_checks[0].get("status") == "pass"
         and isinstance(checks, list) and bool(checks)
@@ -1039,7 +1053,7 @@ def _apply_master_layout_review_policy(report, verified_receipt):
     if complete:
         report["visual_evidence_limitations"] = [
             ("已核验服务器分页、目录、字体及对象位置；学生本机 Word/WPS 的分页可能不同。"
-             if verified_receipt.get("version") == SERVER_TOC_VERSION else
+             if verified_receipt.get("version") in {SERVER_TOC_VERSION, SERVER_BODY_ONLY_VERSION} else
              "已核验 Word 分页、目录、字体及对象位置；图片内容、视觉裁切和其他 Word/WPS 环境的显示效果未逐项验证。")
         ]
 
@@ -1062,8 +1076,10 @@ def inspect_master_output(data, project, template, source, report):
             item["unit"] = unit
         report["checks"].append(item)
     layout_receipt = None
+    profile = None
     try:
         profile = verify_profile(template, source)
+        effective_headings, structure_edited = resolve_effective_headings(profile, project)
         source = commentless_source(source)
         check("prepared_source",digest(package_manifest(source))==profile["prepared_source_manifest_sha256"],"comment-free source")
         with zipfile.ZipFile(io.BytesIO(source)) as original, zipfile.ZipFile(io.BytesIO(data)) as output:
@@ -1072,6 +1088,36 @@ def inspect_master_output(data, project, template, source, report):
             source_root, root = load_part(original,"word/document.xml"), load_part(output,"word/document.xml")
             if any(n.getroottree().docinfo.doctype for n in (source_root,root)):
                 raise ValueError("DTD is forbidden")
+            sample_placeholder_removals = profile.get("sample_placeholder_removals") or []
+            if sample_placeholder_removals:
+                from app.services.sample_placeholders import find_sample_placeholder_nodes
+                leaked = [
+                    {"code": code, "location": node.getroottree().getpath(node)}
+                    for code, node in find_sample_placeholder_nodes(root)
+                    if not node.xpath(
+                        "ancestor::*[local-name()='sdt']"
+                        "[starts-with(*[local-name()='sdtPr']/*[local-name()='tag']/@*[local-name()='val'],'pg-region:')"
+                        " or starts-with(*[local-name()='sdtPr']/*[local-name()='tag']/@*[local-name()='val'],'pg-field:')]"
+                    )
+                ]
+                check("sample_placeholders_stripped", not leaked,
+                      "confirmed sample placeholder objects outside generated regions",
+                      expected="absent", actual=leaked)
+            semantic_removals = [
+                r for r in (profile.get("semantic_instruction_removals") or [])
+                if r.get("part", "word/document.xml") == "word/document.xml"
+            ]
+            if semantic_removals:
+                output_ns = {k: v for element in root.iter() for k, v in element.nsmap.items() if k}
+                removal_leaks = [
+                    {"node_id": removal["node_id"], "location": removal["location"]}
+                    for removal in semantic_removals
+                    for node in root.xpath(removal["location"], namespaces=output_ns)
+                    if "".join(t.text or "" for t in node.findall(".//" + qn("w:t"))).strip()
+                ]
+                check("semantic_instructions_stripped", not removal_leaks,
+                      "grounded semantic instruction removal nodes",
+                      expected="absent", actual=removal_leaks)
             expected_block_names = {
                 block_bookmark_name(block.id, role).casefold()
                 for section in project.sections for block in section.paragraphs
@@ -1097,7 +1143,10 @@ def inspect_master_output(data, project, template, source, report):
             source_names, output_names = set(original.namelist()),set(output.namelist())
             from app.services.page_number_policy import CONTENT_TYPE, PART, REL_ID, REL_TYPE, footer_bytes, sections
             page_policy = profile.get("body_page_number_policy")
-            from app.services.office_layout import NATIVE_TOC_VERSION, SERVER_TOC_VERSION, RECEIPT_PART, verify_layout_receipt, heading_name
+            from app.services.office_layout import (
+                NATIVE_BODY_ONLY_VERSION, NATIVE_TOC_VERSION, RECEIPT_PART, SERVER_BODY_ONLY_VERSION,
+                SERVER_TOC_VERSION, heading_name, verify_layout_receipt,
+            )
             toc_active = profile.get("toc_active", False)
             layout_receipt = None
             if toc_active:
@@ -1106,8 +1155,14 @@ def inspect_master_output(data, project, template, source, report):
                     check("layout_receipt", True, "directory pagination", expected="signed receipt bound to current output, project, template and worker")
                 except Exception as exc:
                     check("layout_receipt", False, "directory pagination", expected="valid signed measured receipt", actual=type(exc).__name__)
+            elif RECEIPT_PART in output_names:
+                try:
+                    layout_receipt = verify_layout_receipt(data, project, profile)
+                    check("layout_receipt", True, "directory pagination", expected="signed receipt bound to current output, project, template and worker (non-TOC)")
+                except Exception as exc:
+                    check("layout_receipt", False, "directory pagination", expected="valid signed measured receipt", actual=type(exc).__name__)
             else:
-                check("layout_receipt", RECEIPT_PART not in output_names, "directory pagination", expected="no receipt for templates without mapped TOC")
+                check("layout_receipt", True, "directory pagination", expected="no receipt for templates without mapped TOC, or a verified non-TOC receipt")
             if profile.get("cover_pagination") is not None:
                 from app.services.office_layout import cover_pagination_result
                 cover_result = cover_pagination_result(profile, layout_receipt)
@@ -1117,10 +1172,13 @@ def inspect_master_output(data, project, template, source, report):
             # its signed receipt does not authorize changes to source parts or
             # styles. Legacy Office round-trips may have rewritten those parts.
             roundtrip_authorized = (layout_receipt is not None
-                                    and layout_receipt.get("version") not in {NATIVE_TOC_VERSION, SERVER_TOC_VERSION})
+                                    and layout_receipt.get("version") not in {
+                                        NATIVE_TOC_VERSION, SERVER_TOC_VERSION,
+                                        NATIVE_BODY_ONLY_VERSION, SERVER_BODY_ONLY_VERSION,
+                                    })
             mutable = {"word/document.xml","word/_rels/document.xml.rels","[Content_Types].xml","word/settings.xml", "word/styles.xml"}
             check("indent_baseline_styles", _generated_indent_baselines(
-                load_part(original, "word/styles.xml"), styles_root, root, profile,
+                load_part(original, "word/styles.xml"), styles_root, root, effective_headings,
                 word_roundtrip=roundtrip_authorized), "generated content styles")
             source_media = {hashlib.sha256(original.read(n)).hexdigest() for n in source_names if n.startswith("word/media/")}
             output_media = {hashlib.sha256(output.read(n)).hexdigest() for n in output_names if n.startswith("word/media/")}
@@ -1169,7 +1227,7 @@ def inspect_master_output(data, project, template, source, report):
                 for n in added_parts
             )
             check("new_parts", added_parts_ok and added_media_ok
-                  and (RECEIPT_PART in output_names if toc_active else RECEIPT_PART not in output_names)
+                  and (RECEIPT_PART in output_names if toc_active else True)
                   and (PART in added_parts if page_policy else PART not in added_parts), "package parts")
             if page_policy:
                 footer = load_part(output, PART)
@@ -1299,7 +1357,7 @@ def inspect_master_output(data, project, template, source, report):
                 for marker in doc.xpath(".//w:bookmarkStart | .//w:bookmarkEnd", namespaces=NS):
                     if generated_marker(marker):
                         marker.getparent().remove(marker)
-                for content in doc.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]/w:sdtContent",namespaces=NS):
+                for content in doc.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",namespaces=NS):
                     for item in list(content):
                         content.remove(item)
                 if doc is actual_static:
@@ -1331,7 +1389,14 @@ def inspect_master_output(data, project, template, source, report):
                   expected="fixed objects and links retain their confirmed source relationships")
             def structural(node):
                 return [node.tag,sorted(node.attrib.items()),node.text or "",[structural(c) for c in node]]
-            check("fixed_body_and_sections",digest(structural(actual_static))==profile["protected_document_sha256"],"cover, fixed text, section breaks, heading order")
+            if structure_edited:
+                from app.services.source_template_profile import freeze_protected_structure
+                expected_static_sha256 = freeze_protected_structure(
+                    source_root, copy.deepcopy(profile),
+                    effective_headings=effective_headings, structure_edited=True)
+            else:
+                expected_static_sha256 = profile["protected_document_sha256"]
+            check("fixed_body_and_sections",digest(structural(actual_static))==expected_static_sha256,"cover, fixed text, section breaks, heading order")
             if profile.get("manuscript_headings_sha256"):
                 check("manuscript_structure", digest([(s.type, s.title) for s in project.sections
                     if s.type in {"heading1", "heading2", "heading3"}]) == profile["manuscript_headings_sha256"],
@@ -1370,7 +1435,7 @@ def inspect_master_output(data, project, template, source, report):
                     # run. Keep those characters when comparing the actual
                     # label to the authenticated layout receipt.
                     label="".join(text for _, text in runs[:page_index]).rstrip(" .\t\u2026·") if page_index is not None else ""
-                    matches=[heading for heading in profile["headings"] if heading.get("kind")!="toc" and heading_name(label)==heading_name(heading["title"])]
+                    matches=[heading for heading in effective_headings if heading.get("kind")!="toc" and heading_name(label)==heading_name(heading["title"])]
                     good &= len(matches)==1
                     row=receipt_by_key.get(matches[0]["key"]) if len(matches)==1 else None
                     anchors=paragraph.xpath("./w:hyperlink/@w:anchor",namespaces=NS)
@@ -1434,7 +1499,7 @@ def inspect_master_output(data, project, template, source, report):
 
             block_ids = [block.id for section in project.sections for block in section.paragraphs]
             check("block_ids_unique", len(block_ids) == len(set(block_ids)), "project content")
-            for heading in profile["headings"]:
+            for heading in effective_headings:
                 if heading["kind"] == "toc":
                     continue
                 section = sections_for_anchors.get(heading["key"])
@@ -1578,7 +1643,7 @@ def inspect_master_output(data, project, template, source, report):
             if digit_rule:
                 numbering = load_part(output, "word/numbering.xml")
                 styles = load_part(output, "word/styles.xml")
-                for heading in profile["headings"]:
+                for heading in effective_headings:
                     if heading.get("kind") not in HEADING_KINDS:
                         continue
                     marks = root.xpath(".//w:bookmarkStart[@w:name=$name]", namespaces=NS,
@@ -1668,7 +1733,16 @@ def inspect_master_output(data, project, template, source, report):
                                     if k.startswith(("font.", "paragraph."))}
                         expected.update({k: v for k, v in paragraph_rules.items() if k.startswith("paragraph.")})
                         style(p, expected, field["key"], color_scope=content)
-            expected_regions = [h["key"] for h in profile["headings"] if h["kind"]!="toc"]
+            for slot in profile.get("semantic_cover_slots", []):
+                content = get("pg-semantic-field:" + slot["field_key"])
+                if content is None:
+                    if slot.get("required"):
+                        check("semantic_cover_slot_filled", False, slot["field_key"],
+                              expected="grounded cover slot rendered", actual="missing")
+                    continue
+                check("semantic_cover_slot_filled",
+                      paragraph_text(content) == project.meta.get(slot["field_key"], ""), slot["field_key"])
+            expected_regions = [h["key"] for h in effective_headings if h["kind"]!="toc"]
             check("project_sections",[s.key for s in project.sections]==expected_regions,"project section order")
             sections = {s.key:s for s in project.sections}
             if uses_sequential_reference_numbering(project, blocking_only=True):
@@ -1690,7 +1764,7 @@ def inspect_master_output(data, project, template, source, report):
                 check("reference_sequential_numbers", complete and actual_numbers == expected_numbers,
                       "references", expected=expected_numbers, actual=actual_numbers)
             chapter=figure=table_number=0
-            measured_headings = [h for h in profile["headings"] if h["kind"] != "toc"]
+            measured_headings = [h for h in effective_headings if h["kind"] != "toc"]
             for heading_index, heading in enumerate(measured_headings):
                 if heading["kind"]=="heading1":
                     chapter+=1; figure=table_number=0
@@ -1878,9 +1952,9 @@ def inspect_master_output(data, project, template, source, report):
                             same_page, pages = _object_page_relation(block, layout_receipt)
                             check("figure_pagination", same_page, block.id,
                                   expected="image and caption on the same Word page", actual=pages)
-                        caption=re.sub(r"^图\s*\d+(?:[.\-]\d+)*\s*","",block.image.caption).strip()
-                        gap = "\u3000" if profile.get("caption_number_title_gap", {}).get("figure_caption") == "one_character" else " "
-                        check("figure_caption",len(nodes)==2 and paragraph_text(nodes[-1])==f"图 {chapter}.{figure}{gap}{caption}".rstrip(),block.id)
+                        caption=strip_figure_caption_prefix(block.image.caption)
+                        caption_gap_mode = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("figure_caption")); gap = gap_character(caption_gap_mode)
+                        caption_prefix = format_figure_caption(profile.get("caption_policy"), chapter, figure); check("figure_caption",len(nodes)==2 and paragraph_text(nodes[-1])==f"{caption_prefix}{gap}{caption}".rstrip(),block.id)
                         if len(nodes) == 2 and caption and gap == "\u3000":
                             from app.core.export.caption_format import has_one_character_gap_width
                             check("figure_caption_gap_width", has_one_character_gap_width(nodes[-1]), block.id,
@@ -1895,31 +1969,35 @@ def inspect_master_output(data, project, template, source, report):
                             table=tables[0]; grid=table.findall(f"{qn('w:tblGrid')}/{qn('w:gridCol')}")
                             width=sum(int(c.get(qn("w:w"),"0")) for c in grid)/567
                             check("table_geometry",len(grid)==block.table.cols and abs(width-maximum_width)<.03 and all(abs(int(c.get(qn("w:w"),"0"))/567-maximum_width/block.table.cols)<.01 for c in grid),block.id)
-                            from app.services.table_borders import EDGES, default_table_borders, has_cell_border_overrides
+                            from app.services.table_borders import EDGES, default_table_borders, has_cell_border_overrides, three_line_table_borders_match
                             expected_borders = profile.get("table_borders") or (block.table.borders.model_dump() if block.table.borders else None) or default_table_borders()
                             tblprs = table.findall(qn("w:tblPr"))
                             tblpr = tblprs[0] if len(tblprs) == 1 else None
-                            border_sets = tblpr.findall(qn("w:tblBorders")) if tblpr is not None else []
-                            borders = border_sets[0] if len(border_sets) == 1 else None
-                            actual_borders = {}
-                            safe_borders = (borders is not None and not borders.attrib and not (borders.text or "").strip()
-                                            and len(borders) == len(EDGES))
-                            if borders is not None:
-                                for edge in EDGES:
-                                    found = borders.findall(qn("w:" + edge))
-                                    if len(found) == 1:
-                                        node = found[0]
-                                        safe_borders &= (set(node.attrib) == {qn("w:val"), qn("w:color"), qn("w:sz"), qn("w:space")}
-                                                         and not len(node) and not (node.text or "").strip())
-                                        actual_borders[edge] = {"style": node.get(qn("w:val")), "color": node.get(qn("w:color")),
-                                            "size": node.get(qn("w:sz")), "space": node.get(qn("w:space"))}
-                                    else:
-                                        safe_borders = False
-                            expected_xml_borders = {edge: {key: str(value) for key, value in rule.items()}
-                                                    for edge, rule in expected_borders.items()}
-                            check("table_borders", safe_borders and actual_borders == expected_xml_borders
-                                  and not has_cell_border_overrides(table),
-                                  block.id, expected=expected_xml_borders, actual=actual_borders)
+                            if isinstance(expected_borders, dict) and expected_borders.get("policy") == "three_line":
+                                check("table_borders", three_line_table_borders_match(table, expected_borders),
+                                      block.id, expected=expected_borders, actual="rendered cell border pattern")
+                            else:
+                                border_sets = tblpr.findall(qn("w:tblBorders")) if tblpr is not None else []
+                                borders = border_sets[0] if len(border_sets) == 1 else None
+                                actual_borders = {}
+                                safe_borders = (borders is not None and not borders.attrib and not (borders.text or "").strip()
+                                                and len(borders) == len(EDGES))
+                                if borders is not None:
+                                    for edge in EDGES:
+                                        found = borders.findall(qn("w:" + edge))
+                                        if len(found) == 1:
+                                            node = found[0]
+                                            safe_borders &= (set(node.attrib) == {qn("w:val"), qn("w:color"), qn("w:sz"), qn("w:space")}
+                                                             and not len(node) and not (node.text or "").strip())
+                                            actual_borders[edge] = {"style": node.get(qn("w:val")), "color": node.get(qn("w:color")),
+                                                "size": node.get(qn("w:sz")), "space": node.get(qn("w:space"))}
+                                        else:
+                                            safe_borders = False
+                                expected_xml_borders = {edge: {key: str(value) for key, value in rule.items()}
+                                                        for edge, rule in expected_borders.items()}
+                                check("table_borders", safe_borders and actual_borders == expected_xml_borders
+                                      and not has_cell_border_overrides(table),
+                                      block.id, expected=expected_xml_borders, actual=actual_borders)
                             alignment = tblpr.find(qn("w:jc")) if tblpr is not None else None
                             check("table_alignment", alignment is not None and alignment.get(qn("w:val")) == "center", block.id)
                             for row_index, row in enumerate(table.findall(qn("w:tr"))):
@@ -1935,9 +2013,9 @@ def inspect_master_output(data, project, template, source, report):
                                   expected="no fixed or invalid direct row height")
                             check("table_style_row_height", _table_style_row_heights_allow_growth(table, styles_root), block.id,
                                   expected="no fixed or invalid inherited table-style row height")
-                        caption=re.sub(r"^表\s*\d+(?:[.\-]\d+)*\s*","",block.table.caption).strip()
-                        gap = "\u3000" if profile.get("caption_number_title_gap", {}).get("table_caption") == "one_character" else " "
-                        check("table_caption",len(nodes)==2 and paragraph_text(nodes[0])==f"表 {chapter}.{table_number}{gap}{caption}".rstrip() and nodes[-1].tag==qn("w:tbl"),block.id)
+                        caption=strip_table_caption_prefix(block.table.caption)
+                        caption_gap_mode = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("table_caption")); gap = gap_character(caption_gap_mode)
+                        caption_prefix = format_table_caption(profile.get("caption_policy"), chapter, table_number); check("table_caption",len(nodes)==2 and paragraph_text(nodes[0])==f"{caption_prefix}{gap}{caption}".rstrip() and nodes[-1].tag==qn("w:tbl"),block.id)
                         if len(nodes) == 2 and caption and gap == "\u3000":
                             from app.core.export.caption_format import has_one_character_gap_width
                             check("table_caption_gap_width", has_one_character_gap_width(nodes[0]), block.id,
@@ -1983,7 +2061,7 @@ def inspect_master_output(data, project, template, source, report):
     report["check_count"]=len(report["checks"])
     report["passed_count"]=sum(c["status"]=="pass" for c in report["checks"])
     report["status"]="pass" if report["check_count"] and report["check_count"]==report["passed_count"] else "fail"
-    from app.services.output_acceptance import apply_1101_acceptance_contract
-    apply_1101_acceptance_contract(report)
+    from app.services.output_acceptance import apply_acceptance_contract
+    apply_acceptance_contract(report, profile=profile)
     _apply_master_layout_review_policy(report, layout_receipt)
     return report

@@ -22,7 +22,7 @@ from app.services import office_layout as layout
 from app.services.export_time_budget import check_export_budget
 from app.services.master_layout_anchors import required_layout_bookmarks, required_table_row_targets
 from app.services.project_versions import project_content_hash
-from app.services.source_template_profile import ProfileError, digest
+from app.services.source_template_profile import ProfileError, digest, resolve_effective_headings
 from app.services.word_native_layout import (
     WordNativeLayoutError, _directory_references, _validate_extra_bookmarks, _validate_table_targets,
 )
@@ -151,7 +151,43 @@ def _pdf_destinations(path: Path) -> tuple[int, dict[str, int]]:
     return len(reader.pages), result
 
 
-def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], directory: Path) -> dict:
+def _pdf_cover_pages(path: Path, boundary_page: int) -> list[dict]:
+    """Measure per-page text/image occupancy for pages before the cover boundary."""
+    reader = PdfReader(path)
+    if not 0 < boundary_page <= len(reader.pages):
+        raise ProfileError("服务器封面边界页无效")
+    pages = []
+    for index in range(boundary_page):
+        page = reader.pages[index]
+        text_present = bool((page.extract_text() or "").strip())
+        has_image = bool(page.images)
+        pages.append({"page": index + 1, "text_present": text_present, "has_image": has_image})
+    return pages
+
+
+def _measure_server_cover_evidence(pdf_path: Path, profile, positions: dict[str, int], page_count: int,
+                                    pdf_sha256: str, source_sha256: str) -> dict | None:
+    policy = layout._cover_policy(profile)
+    if policy is None:
+        return None
+    boundary_page = positions.get(policy["boundary_bookmark"])
+    if type(boundary_page) is not int:
+        raise ProfileError("服务器封面边界书签缺失")
+    pages = _pdf_cover_pages(pdf_path, boundary_page)
+    evidence = {"scope": layout._SERVER_COVER_SCOPE, "source_sha256": source_sha256, "pdf_sha256": pdf_sha256,
+                "page_count": page_count, "boundary_bookmark": policy["boundary_bookmark"],
+                "boundary_page": boundary_page, "pages": pages}
+    pdf_summary = {"pdf_sha256": pdf_sha256, "page_count": page_count,
+                   "extra_bookmarks": [{"bookmark": name, "physical_page": page} for name, page in positions.items()]}
+    layout._validated_server_cover_evidence(evidence, policy, pdf_summary, source_sha256)
+    result = layout.server_cover_pagination_result(policy, evidence)
+    if not result["ok"]:
+        raise ProfileError("封面分页不符合已确认的模板规则：" + result["reason"])
+    return evidence
+
+
+def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], directory: Path,
+           toc_active: bool = True) -> dict:
     names = required_layout_bookmarks(project, profile)
     targets = required_table_row_targets(project, profile)
     raw = io.BytesIO()
@@ -182,52 +218,66 @@ def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], director
     if any(layout._font_name(font) not in before_fonts or layout._font_name(font) not in actual_fonts
            for font in layout._required_fonts(project, profile, parts)):
         raise ProfileError("服务器排版结果缺少所需字体")
-    updated_rows, _ = layout._read_toc(directory / "render/updated.docx", profile, allow_server_style_aliases=True)
-    if layout._toc_state(updated_rows) != layout._toc_state(rows):
-        raise ProfileError("最终文件的目录页码与服务器排版不一致")
-    layout._layout_destinations(after["destinations"], rows)
+    if toc_active:
+        updated_rows, _ = layout._read_toc(directory / "render/updated.docx", profile, allow_server_style_aliases=True)
+        if layout._toc_state(updated_rows) != layout._toc_state(rows):
+            raise ProfileError("最终文件的目录页码与服务器排版不一致")
+        layout._layout_destinations(after["destinations"], rows)
     positions = [{"bookmark": name, "physical_page": after_positions[name]} for name in names]
     measured_tables = []
     for table, target in zip(tables, targets):
         measured_rows = [{"row": index, "start_page": after_positions[pair[0]], "end_page": after_positions[pair[1]]}
                          for index, pair in enumerate(table["markers"], 1)]
         measured_tables.append({"bookmark": target["bookmark"], "rows": measured_rows})
+    pdf_sha256 = hashlib.sha256((directory / "render/after.pdf").read_bytes()).hexdigest()
+    cover_evidence = _measure_server_cover_evidence(
+        directory / "render/after.pdf", profile, after_positions, after_pages, pdf_sha256,
+        hashlib.sha256(parts["word/document.xml"]).hexdigest())
     return {"page_count": after_pages, "extra_bookmarks": positions, "table_rows": {"tables": measured_tables},
-            "fonts": after["fonts"], "pdf_sha256": hashlib.sha256((directory / "render/after.pdf").read_bytes()).hexdigest()}
+            "fonts": after["fonts"], "pdf_sha256": pdf_sha256, "cover_evidence": cover_evidence}
 
 
 def refresh_server_layout(output_path: Path, project, profile) -> None:
-    if layout._cover_policy(profile) is not None:
-        raise ProfileError("服务器排版暂不能核验该模板的封面分页规则")
+    toc_active = profile.get("toc_active", False)
     with zipfile.ZipFile(output_path) as archive:
         parts = {name: archive.read(name) for name in archive.namelist()}
     with tempfile.TemporaryDirectory(prefix="paperguard-server-layout-") as temporary:
         directory = Path(temporary)
-        previous = None
         rows = []
-        for attempt in range(4):
+        if toc_active:
+            previous = None
+            for attempt in range(4):
+                check_export_budget()
+                source = directory / f"input-{attempt}.docx"
+                _write_package(source, _server_layout_input_parts(parts, profile))
+                run = directory / f"round-{attempt}"
+                layout._office_roundtrip(source, run, named_destinations=True)
+                before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
+                rows, _ = layout._read_toc(run / "updated.docx", profile, allow_server_style_aliases=True)
+                with zipfile.ZipFile(run / "updated.docx") as measured:
+                    from app.core.extract.xml_utils import load_part
+                    styles = load_part(measured, "word/styles.xml")
+                root = etree.fromstring(parts["word/document.xml"])
+                placeholder = root.xpath(".//w:sdtPr/w:tag[@w:val='pg-toc:placeholder']", namespaces=NS)
+                current = None if placeholder else layout._source_toc_state(root, profile)
+                before_state = (before["page_count"], before["destinations"])
+                after_state = (after["page_count"], after["destinations"])
+                stable = current == layout._toc_state(rows) and before_state == after_state and previous == after_state
+                layout._replace_toc_rows(parts, rows, profile, character_styles_root=styles)
+                previous = after_state
+                if stable:
+                    break
+            else:
+                raise ProfileError("服务器目录与分页未能收敛")
+        else:
             check_export_budget()
-            source = directory / f"input-{attempt}.docx"
+            source = directory / "input-0.docx"
             _write_package(source, _server_layout_input_parts(parts, profile))
-            run = directory / f"round-{attempt}"
+            run = directory / "round-0"
             layout._office_roundtrip(source, run, named_destinations=True)
             before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
-            rows, _ = layout._read_toc(run / "updated.docx", profile, allow_server_style_aliases=True)
-            with zipfile.ZipFile(run / "updated.docx") as measured:
-                from app.core.extract.xml_utils import load_part
-                styles = load_part(measured, "word/styles.xml")
-            root = etree.fromstring(parts["word/document.xml"])
-            placeholder = root.xpath(".//w:sdtPr/w:tag[@w:val='pg-toc:placeholder']", namespaces=NS)
-            current = None if placeholder else layout._source_toc_state(root, profile)
-            before_state = (before["page_count"], before["destinations"])
-            after_state = (after["page_count"], after["destinations"])
-            stable = current == layout._toc_state(rows) and before_state == after_state and previous == after_state
-            layout._replace_toc_rows(parts, rows, profile, character_styles_root=styles)
-            previous = after_state
-            if stable:
-                break
-        else:
-            raise ProfileError("服务器目录与分页未能收敛")
+            if (before["page_count"], before["destinations"]) != (after["page_count"], after["destinations"]):
+                raise ProfileError("服务器排版分页未能收敛")
         content_types = etree.fromstring(parts["[Content_Types].xml"])
         if not any(node.get("Extension") == "json" for node in content_types):
             etree.SubElement(content_types, "{http://schemas.openxmlformats.org/package/2006/content-types}Default",
@@ -235,23 +285,27 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
         parts["[Content_Types].xml"] = etree.tostring(content_types, xml_declaration=True, encoding="UTF-8", standalone=True)
         first_dir = directory / "first-probe"
         first_dir.mkdir()
-        measured = _probe(parts, project, profile, rows, first_dir)
+        measured = _probe(parts, project, profile, rows, first_dir, toc_active)
         manifest = digest({name: hashlib.sha256(data).hexdigest() for name, data in sorted(parts.items())})
-        receipt = {"version": layout.SERVER_TOC_VERSION, "page_reference_mode": "bookmark_pageref",
+        version = layout.SERVER_TOC_VERSION if toc_active else layout.SERVER_BODY_ONLY_VERSION
+        receipt = {"version": version, "page_reference_mode": "bookmark_pageref",
                    "pagination_source": "libreoffice_server", "state_stable": True,
+                   "toc_active": toc_active,
                    "pagination_measurement": "two_refreshed_layouts",
                    "worker_sha256": hashlib.sha256(layout.WORKER.read_bytes()).hexdigest(),
                    "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                    "dependency_sha256": json.loads(layout.DEPENDENCY.read_text())["sha256"],
                    "source_profile_sha256": profile["profile_sha256"], "project_content_hash": project_content_hash(project),
-                   "document_manifest_sha256": manifest, "toc": layout._toc_state(rows),
-                   "page_count": measured["page_count"], "server_layout": measured}
-        receipt["signature"] = layout._mac(receipt, layout.SERVER_TOC_VERSION)
+                   "document_manifest_sha256": manifest, "toc": layout._toc_state(rows) if toc_active else [],
+                   "page_count": measured["page_count"], "server_layout": measured,
+                   "cover_evidence": measured.get("cover_evidence")}
+        receipt["signature"] = layout._mac(receipt, version)
         parts[layout.RECEIPT_PART] = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         final_dir = directory / "final-probe"
         final_dir.mkdir()
-        final = _probe(parts, project, profile, rows, final_dir)
-        if any(final[key] != measured[key] for key in ("page_count", "extra_bookmarks", "table_rows", "fonts")):
+        final = _probe(parts, project, profile, rows, final_dir, toc_active)
+        if (any(final[key] != measured[key] for key in ("page_count", "extra_bookmarks", "table_rows", "fonts"))
+                or final.get("cover_evidence") != measured.get("cover_evidence")):
             raise ProfileError("最终文件与服务器分页证据不一致")
         candidate = directory / "final.docx"
         _write_package(candidate, parts)
@@ -265,8 +319,13 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
 
 def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
     receipt = dict(receipt)
+    toc_active = profile.get("toc_active", False)
+    expected_version = layout.SERVER_TOC_VERSION if toc_active else layout.SERVER_BODY_ONLY_VERSION
+    version = receipt.get("version")
+    if version != expected_version or receipt.get("toc_active") != toc_active:
+        raise ProfileError("服务器排版证据版本与模板目录状态不一致")
     signature = receipt.pop("signature", "")
-    if not hmac.compare_digest(str(signature), layout._mac(receipt, layout.SERVER_TOC_VERSION)):
+    if not hmac.compare_digest(str(signature), layout._mac(receipt, version)):
         raise ProfileError("服务器排版证据签名无效")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         parts = {name: archive.read(name) for name in archive.namelist() if name != layout.RECEIPT_PART}
@@ -286,9 +345,13 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
             or receipt.get("dependency_sha256") != json.loads(layout.DEPENDENCY.read_text())["sha256"]
             or not isinstance(server, dict) or type(receipt.get("page_count")) is not int
             or not 1 <= receipt["page_count"] <= 500 or server.get("page_count") != receipt["page_count"]
-            or not re.fullmatch(r"[0-9a-f]{64}", str(server.get("pdf_sha256", "")))
-            or layout._cover_policy(profile) is not None):
+            or not re.fullmatch(r"[0-9a-f]{64}", str(server.get("pdf_sha256", "")))):
         raise ProfileError("服务器排版证据与当前文件或模板不一致")
+    cover_policy = layout._cover_policy(profile)
+    layout._validated_server_cover_evidence(receipt.get("cover_evidence"), cover_policy, server,
+                                             hashlib.sha256(parts["word/document.xml"]).hexdigest())
+    if cover_policy is not None and not layout.server_cover_pagination_result(cover_policy, receipt["cover_evidence"])["ok"]:
+        raise ProfileError("服务器封面分页证据表明排版不符合已确认的模板规则")
     names = required_layout_bookmarks(project, profile)
     targets = required_table_row_targets(project, profile)
     try:
@@ -308,20 +371,24 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
             or any(layout._font_name(font) not in {layout._font_name(item) for item in fonts}
                    for font in layout._required_fonts(project, profile, parts))):
         raise ProfileError("服务器排版证据缺少所需字体")
-    toc = receipt.get("toc")
-    refs = _directory_references(data)
-    expected = {item["target_key"] for item in profile.get("toc_entries", [])}
-    if (not isinstance(toc, list) or len(toc) != len(refs)
-            or len({row.get("key") for row in toc if isinstance(row, dict)}) != len(toc)
-            or not expected.issubset({row.get("key") for row in toc if isinstance(row, dict)})):
-        raise ProfileError("服务器目录证据不完整")
-    headings = {item["key"]: item for item in profile.get("headings", [])}
-    for row, (bookmark, page) in zip(toc, refs):
-        heading = headings.get(row.get("key"))
-        if (not heading or row.get("target_title") != heading.get("title")
-                or row.get("bookmark") != bookmark or bookmark != heading.get("bookmark_name")
-                or row.get("page") != page or not re.fullmatch(r"[1-9][0-9]*|[ivxlcdmIVXLCDM]+", str(page))):
-            raise ProfileError("服务器目录证据与当前文档不一致")
+    if toc_active:
+        toc = receipt.get("toc")
+        refs = _directory_references(data)
+        expected = {item["target_key"] for item in profile.get("toc_entries", [])}
+        if (not isinstance(toc, list) or len(toc) != len(refs)
+                or len({row.get("key") for row in toc if isinstance(row, dict)}) != len(toc)
+                or not expected.issubset({row.get("key") for row in toc if isinstance(row, dict)})):
+            raise ProfileError("服务器目录证据不完整")
+        effective_headings, _ = resolve_effective_headings(profile, project)
+        headings = {item["key"]: item for item in effective_headings}
+        for row, (bookmark, page) in zip(toc, refs):
+            heading = headings.get(row.get("key"))
+            if (not heading or row.get("target_title") != heading.get("title")
+                    or row.get("bookmark") != bookmark or bookmark != heading.get("bookmark_name")
+                    or row.get("page") != page or not re.fullmatch(r"[1-9][0-9]*|[ivxlcdmIVXLCDM]+", str(page))):
+                raise ProfileError("服务器目录证据与当前文档不一致")
+    elif receipt.get("toc"):
+        raise ProfileError("非目录服务器排版证据不应包含目录项")
     tables = (server.get("table_rows") or {}).get("tables")
     if not isinstance(tables, list) or len(tables) != len(targets):
         raise ProfileError("服务器表格分页证据不完整")

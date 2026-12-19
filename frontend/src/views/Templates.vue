@@ -21,6 +21,7 @@
       <div class="panel-heading">
         <div>
           <h2>{{ importResult.filename || importResult.name }} {{ t('templates.importResult') }}</h2>
+          <span v-if="importResult.definition.extensions?.spec_source" class="spec-source-badge" data-test="spec-source-badge">{{ t('semanticImport.specSourceBadge', { filename: importResult.definition.extensions.spec_source.filename, count: importResult.definition.extensions.spec_source.char_count }) }}</span>
         </div>
         <span class="material-symbols-outlined panel-icon" aria-hidden="true">document_scanner</span>
       </div>
@@ -99,9 +100,17 @@
           </button>
           <button class="small" type="button" :disabled="importing" @click="pickImport">
             <span class="material-symbols-outlined" aria-hidden="true">upload_file</span>
-            {{ importing ? t('templates.aiRecognizing') : t('templates.importWord') }}
+            {{ importing ? t('templates.parsing') : t('templates.importWord') }}
           </button>
           <input ref="importInput" data-test="template-import-file" type="file" accept=".doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden @change="onImportPick" />
+          <button class="small" type="button" :title="t('templates.attachSpecHint')" :disabled="importing" data-test="template-spec-pick" @click="pickImportSpec">
+            <span class="material-symbols-outlined" aria-hidden="true">library_books</span>
+            {{ importSpecFile ? t('templates.specFileSelected', { filename: importSpecFile.name }) : t('templates.attachSpec') }}
+          </button>
+          <input ref="importSpecInput" data-test="template-import-spec-file" type="file" accept=".pdf,.docx,.md,.markdown,.txt,.doc,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain" hidden @change="onImportSpecPick" />
+          <button v-if="importSpecFile" type="button" class="icon-action" data-test="template-spec-file-clear" :title="t('common.remove')" @click="clearImportSpec">
+            <span class="material-symbols-outlined" aria-hidden="true">close</span>
+          </button>
         <button v-if="importResult" type="button" class="small" @click="importOpen = true">{{ t('templates.importPreview') }}</button></div>
         <div v-else class="readonly-note">
           <span class="material-symbols-outlined" aria-hidden="true">visibility</span>
@@ -219,6 +228,8 @@ const importFile = ref(null)
 const strippingComments = ref(false)
 const stripResult = ref(null)
 const importInput = ref(null)
+const importSpecFile = ref(null)
+const importSpecInput = ref(null)
 
 const STYLE_KEYS = {
   cover_title: 'templates.style.coverTitle', cover_meta: 'templates.style.coverMeta', abstract: 'section.abstract', english_abstract: 'section.englishAbstract',
@@ -251,6 +262,13 @@ function createNew() {
 }
 
 function pickImport() { importInput.value?.click() }
+function pickImportSpec() { importSpecInput.value?.click() }
+function onImportSpecPick(e) {
+  const f = e.target.files?.[0]
+  e.target.value = ''
+  if (f) importSpecFile.value = f
+}
+function clearImportSpec() { importSpecFile.value = null }
 
 async function onImportPick(e) {
   const f = e.target.files?.[0]
@@ -261,7 +279,7 @@ async function onImportPick(e) {
   stripResult.value = null
   importFile.value = f
   try {
-    importResult.value = await parseDocumentTemplate(f)
+    importResult.value = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
     importOpen.value = true
   } catch (err) {
     error.value = err.message || t('common.operationFailed')
@@ -299,6 +317,7 @@ async function publishFromCandidate(result) {
     if (!templateId) throw new Error(t('common.operationFailed'))
     importResult.value = null
     importFile.value = null
+    importSpecFile.value = null
     stripResult.value = null
     importOpen.value = false
     await loadTemplates()

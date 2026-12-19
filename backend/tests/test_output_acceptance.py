@@ -197,3 +197,26 @@ def test_authenticated_check_manifest_blocks_removed_limitations(field):
     altered["acceptance_signature"] = failed["acceptance_signature"]
 
     assert not output_report_is_acceptable(altered)
+
+
+def test_inspect_master_output_routes_acceptance_contract_by_template_kind(monkeypatch):
+    """P1-3b: inspect_master_output must route through apply_acceptance_contract
+    (profile-aware) instead of hardcoding apply_1101_acceptance_contract, so a
+    1101 template (or one with no declared template_kind, i.e. every frozen
+    profile today) keeps 1101-output-acceptance/6 while a declared generic
+    template_kind gets template-output-acceptance/1."""
+    from app.services import master_docx_check
+    from app.services.output_acceptance import TEMPLATE_ACCEPTANCE_VERSION
+
+    def fake_verify_profile(template, source):
+        return {"profile_sha256": "a" * 64, "template_kind": template}
+
+    monkeypatch.setattr(master_docx_check, "verify_profile", fake_verify_profile)
+
+    report_1101 = {"checks": []}
+    master_docx_check.inspect_master_output(b"", None, None, b"", report_1101)
+    assert report_1101["acceptance_contract"] == CONTRACT_VERSION
+
+    report_generic = {"checks": []}
+    master_docx_check.inspect_master_output(b"", None, "word-master/7", b"", report_generic)
+    assert report_generic["acceptance_contract"] == TEMPLATE_ACCEPTANCE_VERSION

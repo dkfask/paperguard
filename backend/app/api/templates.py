@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict
 
+from app.api import ai as ai_api
 from app.auth import current_user, require_manager, require_template_manager
 from app.core.feature_flags import require_general_document_platform
 from app.core.extract.specification import extract_writing_specification, render_specification_markdown
@@ -62,6 +63,57 @@ _WORD_TEMPLATE_EXTENSIONS = {".doc", ".docx"}
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse", spec_text: str | None = None) -> dict:
+    """Best-effort semantic compile: never raises, never blocks template parsing."""
+    from app.services.template_fact_bundle import build_template_fact_bundle
+    from app.services.template_llm_compiler import compile_template_ir
+    from app.services.template_dual_source import detect_spec_vs_master_conflicts, merge_teacher_conflicts
+    try:
+        bundle = build_template_fact_bundle(docx_bytes)
+    except Exception:
+        return {}
+    ai_completion = None
+    try:
+        resolved = ai_api._resolve_cfg(store, manager)
+    except Exception:
+        resolved = None
+    if resolved:
+        cfg, cfg_source = resolved
+
+        def ai_completion(messages: list[dict[str, str]]) -> str:
+            return ai_api._metered_chat(
+                store, manager, cfg, messages, 0.1,
+                action="template_semantic_compile", source=cfg_source, max_tokens=8000,
+            )
+    result = compile_template_ir(bundle, spec_text=spec_text, ai_completion=ai_completion)
+    ir = result.ir
+    spec_vs_master_conflicts: list = []
+    if spec_text:
+        deterministic_conflicts = detect_spec_vs_master_conflicts(bundle, ir, spec_text)
+        merged_conflicts = merge_teacher_conflicts(list(ir.conflicts_for_teacher), deterministic_conflicts)
+        ir = ir.model_copy(update={"conflicts_for_teacher": merged_conflicts})
+        spec_vs_master_conflicts = merged_conflicts
+    return {
+        "semantic_ir": ir.model_dump(mode="json"),
+        "compiler_mode": result.compiler_mode,
+        "fallback_reason": result.fallback_reason,
+        "grounding_errors": list(result.grounding_errors),
+        "attempts": result.attempts,
+        "conflicts_for_teacher": [c.model_dump(mode="json") for c in ir.conflicts_for_teacher],
+        "spec_vs_master_conflicts": [c.model_dump(mode="json") for c in spec_vs_master_conflicts],
+        "unsupported_gaps": [g.model_dump(mode="json") for g in ir.unsupported_gaps],
+        "fact_nodes_summary": [
+            {"node_id": n.node_id, "kind": n.kind, "paragraph_index": n.paragraph_index,
+             "table_index": n.table_index, "row_index": n.row_index, "col_index": n.col_index,
+             "style_name": n.style_name, "run_colors": n.run_colors, "text": n.text[:80]}
+            for n in bundle.nodes
+            if (n.kind == "table_cell" and n.before_first_heading)
+            or (n.kind == "paragraph" and (n.is_heading_candidate or n.has_color_run))
+            or n.kind in {"callout", "comment", "placeholder"}
+        ],
+    }
 
 
 def get_store() -> Store:
@@ -246,6 +298,9 @@ def publish_writing_profile(tpl_id: str, request: ConfirmWritingProfile,
         raise HTTPException(status_code=409,detail="内容规则确认项与预览不同，请重新预览")
     if sorted(request.confirmed_digit_font_rule_ids) != sorted(published.source_execution.get("confirmed_digit_font_rule_ids") or []):
         raise HTTPException(status_code=409,detail="数字字体确认项与预览不同，请重新预览")
+    if sorted(request.confirmed_sample_placeholder_ids) != sorted(
+            item["node_id"] for item in published.source_execution.get("sample_placeholder_removals") or []):
+        raise HTTPException(status_code=409,detail="示例占位符确认项与预览不同，请重新预览")
     if {key: value.model_dump(mode="json") for key, value in request.inline_label_overrides.items()} != published.source_execution.get("inline_label_overrides", {}):
         raise HTTPException(status_code=409,detail="关键词标签与预览不同，请重新预览")
     if (request.body_page_number.model_dump(mode="json") if request.body_page_number else None) != published.source_execution.get("body_page_number"):
@@ -354,12 +409,25 @@ async def strip_template_comments(file: UploadFile = File(...),
 
 @router.post("/parse", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 async def parse_docx_template_candidate(file: UploadFile = File(...),
+                                        spec_file: UploadFile | None = File(default=None),
                                         manager: dict = Depends(require_manager),
                                         store: Store = Depends(get_store)) -> TemplateParseCandidate:
-    """Parse an uploaded Word document into a generic candidate for human confirmation."""
+    """Parse an uploaded Word document into a generic candidate for human confirmation.
+
+    ``spec_file`` is an optional university format-specification document
+    (.pdf/.docx/.md/.txt/.doc); when present, it is fused with the Word
+    master during semantic compilation and compared against it for
+    spec-vs-master conflicts (P1-1). Omitting it keeps single-file import
+    100% unchanged.
+    """
     filename = Path(file.filename or "").name
     if Path(filename).suffix.lower() not in _WORD_TEMPLATE_EXTENSIONS:
         raise HTTPException(status_code=400, detail="只支持 .doc 或 .docx 文件")
+    spec_text: str | None = None
+    spec_source_meta: dict | None = None
+    if spec_file is not None and (spec_file.filename or "").strip():
+        from app.services.template_dual_source import extract_spec_source_text
+        spec_text, spec_source_meta = extract_spec_source_text(spec_file)
     tmp_dir = Path(tempfile.mkdtemp(prefix="paperguard-template-engine-"))
     try:
         data = read_limited(file, IMPORT_MAX_BYTES)
@@ -389,6 +457,12 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
             scan_status="validated",
         )
         definition = candidate.definition.model_copy(update={"source_docx": source_docx})
+        semantic_result = _run_semantic_compile(stored_data, store, manager, spec_text=spec_text)
+        # spec_source is always recorded (None when no spec_file was uploaded) so the
+        # frontend and the signed profile can both tell dual-source imports apart.
+        definition = definition.model_copy(update={"extensions": {
+            **definition.extensions, **semantic_result, "spec_source": spec_source_meta,
+        }})
         from app.services.template_admission import assess_template_definition
         candidate = candidate.model_copy(update={
             "definition": definition,
@@ -514,6 +588,10 @@ def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
     if path is None or hashlib.sha256(path.read_bytes()).hexdigest() != bound.source_asset.checksum:
         raise HTTPException(status_code=409,detail="候选母版摘要变化，请重新导入")
     request = payload.confirmation
+    if request.semantic_ir is None:
+        inherited_semantic_ir = bound.definition.extensions.get("semantic_ir")
+        if inherited_semantic_ir is not None:
+            request = request.model_copy(update={"semantic_ir": inherited_semantic_ir})
     if payload.preview_only:
         request = request.model_copy(update={"accept_recommended":True,"accept_new_object_defaults":True,"remove_template_instructions":True})
     try:
@@ -550,7 +628,9 @@ def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
     preserve(compiled_version.definition.sections)
     bound.definition.sections=compiled_version.definition.sections
     bound.definition.styles = {key:StyleDefinition.model_validate(style.model_dump(mode="json")) for key,style in paper.styles.items()}
-    bound.definition.allow_structure_edit = False
+    # chapter_policy (word-master/7) may legitimately allow structure edits now;
+    # mirror the signed value instead of forcing the old always-fixed default.
+    bound.definition.allow_structure_edit = paper.allow_structure_edit
     bound.definition.extensions["source_execution"] = dict(paper.source_execution)
     if payload.preview_only:
         # A preview cannot be replayed as an approved publication.
