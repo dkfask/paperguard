@@ -988,7 +988,7 @@ def test_word_directory_rows_use_original_styles_and_only_copy_confirmed_toc(toc
     updated["word/styles.xml"] = b'<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'
     updated["word/document.xml"] = etree.tostring(root)
     before = copy.deepcopy(original)
-    rows = office_layout._word_generated_toc_rows(original, _archive_parts(updated), profile, tmp_path / "toc.docx")
+    rows = office_layout._word_generated_toc_rows(original, _archive_parts(updated), profile, tmp_path / "toc.docx", None)
     assert [(row["key"], row["style_id"], row["page"]) for row in rows] == [("ch1", "TOC1", "8")]
     assert original == before
 
@@ -1014,7 +1014,7 @@ def test_word_directory_rows_reject_unconfirmed_or_unsafe_structures(toc_package
         paragraph.find(".//" + qn("w:t")).text = "未确认的章节"
     updated["word/document.xml"] = etree.tostring(root)
     with pytest.raises(ProfileError):
-        office_layout._word_generated_toc_rows(original, _archive_parts(updated), profile, tmp_path / "toc.docx")
+        office_layout._word_generated_toc_rows(original, _archive_parts(updated), profile, tmp_path / "toc.docx", None)
 
 
 @pytest.fixture

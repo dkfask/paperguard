@@ -434,7 +434,7 @@ def test_word_export_accepts_placeholder_inside_toc_content_control(tmp_path):
 
     original = _nest_placeholder(parts, inside_gallery)
     updated = {name: data for name, data in original.items()}
-    rows = _word_generated_toc_rows(original, _archive(updated), profile, tmp_path / "rows.docx")
+    rows = _word_generated_toc_rows(original, _archive(updated), profile, tmp_path / "rows.docx", None)
     assert [(row["key"], row["page"]) for row in rows] == [("ch1", "8")]
     assert original["word/document.xml"] == updated["word/document.xml"]
 
@@ -453,4 +453,4 @@ def test_word_export_rejects_placeholder_moved_into_a_table(tmp_path):
 
     original = _nest_placeholder(parts, inside_table)
     with pytest.raises(ProfileError, match="不在正文中"):
-        _word_generated_toc_rows(original, _archive(original), profile, tmp_path / "rows.docx")
+        _word_generated_toc_rows(original, _archive(original), profile, tmp_path / "rows.docx", None)
