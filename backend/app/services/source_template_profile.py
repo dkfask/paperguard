@@ -100,6 +100,10 @@ class ConfirmWritingProfile(BaseModel):
     # Re-validated and re-grounded against this source's own fact bundle
     # below — never trusted as-is, whatever the client claims it contains.
     semantic_ir: dict[str, Any] | None = None
+    # Teacher decisions on spec-vs-master conflicts (P1-1), keyed by the
+    # conflict's own code. Validated below against the codes actually present
+    # in semantic_ir.conflicts_for_teacher — never trusted as-is.
+    resolved_conflicts: dict[str, Literal["use_spec", "use_master", "acknowledge"]] = Field(default_factory=dict)
 
 
 def digest(value: Any) -> str:
@@ -612,6 +616,16 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         semantic_cover_slots = resolve_semantic_cover_slots(semantic_ir, semantic_bundle)
         semantic_instruction_removals = resolve_semantic_instruction_removals(semantic_ir, semantic_bundle)
         semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
+        known_conflict_codes = {c.code for c in semantic_ir.conflicts_for_teacher}
+    else:
+        known_conflict_codes = set()
+    if request.resolved_conflicts:
+        invalid_codes = sorted(
+            code for code in request.resolved_conflicts
+            if not code or not code.strip() or code not in known_conflict_codes
+        )
+        if invalid_codes:
+            raise ProfileError("冲突确认项引用未知或已过期的冲突编码：" + "、".join(invalid_codes))
     spec = extract_writing_specification(source_path)
     if request.expected_specification_sha256 != spec.specification_sha256:
         raise ProfileError("规范候选已变化，请重新读取后确认")
@@ -1151,6 +1165,11 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             "source": {"kind": "explicit_template_confirmation", "source_sha256": spec.source_sha256,
                        "specification_sha256": spec.specification_sha256},
         }
+    # Bind the teacher's spec-vs-master decisions to the exact conflict set
+    # they were shown, so a later replay cannot silently swap in a different
+    # conflict list under the same resolution values.
+    profile["resolved_spec_conflicts"] = dict(request.resolved_conflicts)
+    profile["spec_source_sha256"] = digest(sorted(known_conflict_codes)) if known_conflict_codes else ""
     profile["protected_document_sha256"] = freeze_protected_structure(root, profile)
     candidate.source_execution = sign_profile(profile)
     return candidate

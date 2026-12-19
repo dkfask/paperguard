@@ -127,6 +127,11 @@ class TeacherConflictIR(BaseModel):
     description: str
     node_ids: list[str] = Field(default_factory=list)
     suggested_resolution: str = ""
+    # Populated for a spec-vs-master conflict (P1-1): the spec document's own
+    # wording and the measured master fact it disagrees with. Empty for a
+    # conflict that has no dual-source origin, so old callers stay valid.
+    spec_evidence: str = ""
+    master_evidence: str = ""
 
 
 class UnsupportedGapIR(BaseModel):

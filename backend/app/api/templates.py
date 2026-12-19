@@ -65,10 +65,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse") -> dict:
+def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse", spec_text: str | None = None) -> dict:
     """Best-effort semantic compile: never raises, never blocks template parsing."""
     from app.services.template_fact_bundle import build_template_fact_bundle
     from app.services.template_llm_compiler import compile_template_ir
+    from app.services.template_dual_source import detect_spec_vs_master_conflicts, merge_teacher_conflicts
     try:
         bundle = build_template_fact_bundle(docx_bytes)
     except Exception:
@@ -86,15 +87,23 @@ def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, sou
                 store, manager, cfg, messages, 0.1,
                 action="template_semantic_compile", source=cfg_source, max_tokens=8000,
             )
-    result = compile_template_ir(bundle, ai_completion=ai_completion)
+    result = compile_template_ir(bundle, spec_text=spec_text, ai_completion=ai_completion)
+    ir = result.ir
+    spec_vs_master_conflicts: list = []
+    if spec_text:
+        deterministic_conflicts = detect_spec_vs_master_conflicts(bundle, ir, spec_text)
+        merged_conflicts = merge_teacher_conflicts(list(ir.conflicts_for_teacher), deterministic_conflicts)
+        ir = ir.model_copy(update={"conflicts_for_teacher": merged_conflicts})
+        spec_vs_master_conflicts = merged_conflicts
     return {
-        "semantic_ir": result.ir.model_dump(mode="json"),
+        "semantic_ir": ir.model_dump(mode="json"),
         "compiler_mode": result.compiler_mode,
         "fallback_reason": result.fallback_reason,
         "grounding_errors": list(result.grounding_errors),
         "attempts": result.attempts,
-        "conflicts_for_teacher": [c.model_dump(mode="json") for c in result.ir.conflicts_for_teacher],
-        "unsupported_gaps": [g.model_dump(mode="json") for g in result.ir.unsupported_gaps],
+        "conflicts_for_teacher": [c.model_dump(mode="json") for c in ir.conflicts_for_teacher],
+        "spec_vs_master_conflicts": [c.model_dump(mode="json") for c in spec_vs_master_conflicts],
+        "unsupported_gaps": [g.model_dump(mode="json") for g in ir.unsupported_gaps],
         "fact_nodes_summary": [
             {"node_id": n.node_id, "kind": n.kind, "paragraph_index": n.paragraph_index,
              "table_index": n.table_index, "row_index": n.row_index, "col_index": n.col_index,
@@ -400,12 +409,25 @@ async def strip_template_comments(file: UploadFile = File(...),
 
 @router.post("/parse", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 async def parse_docx_template_candidate(file: UploadFile = File(...),
+                                        spec_file: UploadFile | None = File(default=None),
                                         manager: dict = Depends(require_manager),
                                         store: Store = Depends(get_store)) -> TemplateParseCandidate:
-    """Parse an uploaded Word document into a generic candidate for human confirmation."""
+    """Parse an uploaded Word document into a generic candidate for human confirmation.
+
+    ``spec_file`` is an optional university format-specification document
+    (.pdf/.docx/.md/.txt/.doc); when present, it is fused with the Word
+    master during semantic compilation and compared against it for
+    spec-vs-master conflicts (P1-1). Omitting it keeps single-file import
+    100% unchanged.
+    """
     filename = Path(file.filename or "").name
     if Path(filename).suffix.lower() not in _WORD_TEMPLATE_EXTENSIONS:
         raise HTTPException(status_code=400, detail="只支持 .doc 或 .docx 文件")
+    spec_text: str | None = None
+    spec_source_meta: dict | None = None
+    if spec_file is not None and (spec_file.filename or "").strip():
+        from app.services.template_dual_source import extract_spec_source_text
+        spec_text, spec_source_meta = extract_spec_source_text(spec_file)
     tmp_dir = Path(tempfile.mkdtemp(prefix="paperguard-template-engine-"))
     try:
         data = read_limited(file, IMPORT_MAX_BYTES)
@@ -435,9 +457,12 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
             scan_status="validated",
         )
         definition = candidate.definition.model_copy(update={"source_docx": source_docx})
-        semantic_result = _run_semantic_compile(stored_data, store, manager)
-        if semantic_result:
-            definition = definition.model_copy(update={"extensions": {**definition.extensions, **semantic_result}})
+        semantic_result = _run_semantic_compile(stored_data, store, manager, spec_text=spec_text)
+        # spec_source is always recorded (None when no spec_file was uploaded) so the
+        # frontend and the signed profile can both tell dual-source imports apart.
+        definition = definition.model_copy(update={"extensions": {
+            **definition.extensions, **semantic_result, "spec_source": spec_source_meta,
+        }})
         from app.services.template_admission import assess_template_definition
         candidate = candidate.model_copy(update={
             "definition": definition,
