@@ -203,4 +203,69 @@ describe('writing profile publication', () => {
     }))
   })
 
+  it('shows the spec_source badge when the candidate has an attached specification document', () => {
+    const candidate = {
+      candidate_id: 'candidate-spec',
+      definition: { extensions: {
+        semantic_ir: { schema_version: 'template-semantic-ir/1', cover_slots: [], front_and_back_slots: [], chapter_policy: { mode: 'dynamic_archetype' }, instruction_removals: [], sample_placeholder_removals: [], object_policies: {}, toc_and_page_policy: {}, content_rules: [], conflicts_for_teacher: [], unsupported_gaps: [] },
+        compiler_mode: 'llm', attempts: 1, conflicts_for_teacher: [], unsupported_gaps: [], fact_nodes_summary: [],
+        spec_source: { filename: 'spec.pdf', sha256: 'abc', ext: '.pdf', char_count: 3000, truncated: false },
+      } },
+      admission_assessment: { sample_placeholder_candidates: [] },
+    }
+    const wrapper = mount(WritingProfileConfirmation, { props: { template, candidate } })
+    expect(wrapper.get('[data-test="writing-profile-spec-source-badge"]').text()).toContain('spec.pdf')
+  })
+
+  it('does not show the spec_source badge when the candidate has no attached specification', async () => {
+    const candidate = {
+      candidate_id: 'candidate-nospec',
+      definition: { extensions: {
+        semantic_ir: { schema_version: 'template-semantic-ir/1', cover_slots: [], front_and_back_slots: [], chapter_policy: { mode: 'dynamic_archetype' }, instruction_removals: [], sample_placeholder_removals: [], object_policies: {}, toc_and_page_policy: {}, content_rules: [], conflicts_for_teacher: [], unsupported_gaps: [] },
+        compiler_mode: 'llm', attempts: 1, conflicts_for_teacher: [], unsupported_gaps: [], fact_nodes_summary: [],
+      } },
+      admission_assessment: { sample_placeholder_candidates: [] },
+    }
+    const wrapper = mount(WritingProfileConfirmation, { props: { template, candidate } })
+    expect(wrapper.find('[data-test="writing-profile-spec-source-badge"]').exists()).toBe(false)
+  })
+
+  it('submits the caption policy chosen in the semantic import editor for a candidate', async () => {
+    const candidate = {
+      candidate_id: 'candidate-caption',
+      definition: { extensions: {
+        semantic_ir: { schema_version: 'template-semantic-ir/1', cover_slots: [], front_and_back_slots: [], chapter_policy: { mode: 'dynamic_archetype' }, instruction_removals: [], sample_placeholder_removals: [], object_policies: { caption_policy: { figure_pattern: '', table_pattern: '', separator: '' } }, toc_and_page_policy: {}, content_rules: [], conflicts_for_teacher: [], unsupported_gaps: [] },
+        compiler_mode: 'llm', attempts: 1, conflicts_for_teacher: [], unsupported_gaps: [], fact_nodes_summary: [],
+      } },
+      admission_assessment: { sample_placeholder_candidates: [] },
+    }
+    const wrapper = mount(WritingProfileConfirmation, { props: { template, candidate } })
+    await wrapper.get('[data-test="figure-pattern-select"]').setValue('Figure {chapter}.{index}')
+    prepareCandidateWritingProfile.mockResolvedValueOnce({ ...proposal, candidate })
+    await wrapper.get('[data-test="writing-profile-prepare"]').trigger('click'); await flushPromises()
+    expect(prepareCandidateWritingProfile).toHaveBeenCalledWith(candidate, expect.objectContaining({
+      caption_policy: { figure_pattern: 'Figure {chapter}.{index}', table_pattern: '表 {chapter}.{index}', separator: 'space' },
+    }))
+  })
+
+  it('submits resolved_conflicts chosen in the semantic import editor for a candidate', async () => {
+    const candidate = {
+      candidate_id: 'candidate-conflict',
+      definition: { extensions: {
+        semantic_ir: { schema_version: 'template-semantic-ir/1', cover_slots: [], front_and_back_slots: [], chapter_policy: { mode: 'dynamic_archetype' }, instruction_removals: [], sample_placeholder_removals: [], object_policies: {}, toc_and_page_policy: {}, content_rules: [], conflicts_for_teacher: [], unsupported_gaps: [] },
+        compiler_mode: 'llm', attempts: 1, fact_nodes_summary: [], unsupported_gaps: [],
+        conflicts_for_teacher: [{ code: 'c1', title: '字体冲突', description: '规范书与母版字体不一致', node_ids: [], suggested_resolution: '', spec_evidence: '规范书：宋体', master_evidence: '母版：楷体' }],
+      } },
+      admission_assessment: { sample_placeholder_candidates: [] },
+    }
+    const wrapper = mount(WritingProfileConfirmation, { props: { template, candidate } })
+    const resolution = wrapper.get('[data-test="conflict-resolution-c1"]')
+    await resolution.findAll('input[type="radio"]')[0].setValue()
+    prepareCandidateWritingProfile.mockResolvedValueOnce({ ...proposal, candidate })
+    await wrapper.get('[data-test="writing-profile-prepare"]').trigger('click'); await flushPromises()
+    expect(prepareCandidateWritingProfile).toHaveBeenCalledWith(candidate, expect.objectContaining({
+      resolved_conflicts: { c1: 'use_spec' },
+    }))
+  })
+
 })

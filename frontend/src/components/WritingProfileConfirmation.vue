@@ -1,6 +1,7 @@
 <template>
   <section v-if="template.source_docx && template.id" class="profile-confirmation" data-test="writing-profile-confirmation">
     <h3>{{ L('确认规范与母版填充', 'Confirm rules and master layout') }}</h3>
+    <span v-if="specSource" class="spec-source-badge" data-test="writing-profile-spec-source-badge">{{ L(`已附加规范书：${specSource.filename}（${specSource.char_count} 字符）`, `Spec attached: ${specSource.filename} (${specSource.char_count} chars)`) }}</span>
     <p v-if="template.source_execution?.profile_sha256" class="published">{{ L('已发布，新的学生项目会冻结此版本：', 'Published. New projects freeze this version: ') }}{{ template.version }}</p>
     <p>{{ L('正文在母版对应章节内填充；封面、分节和页眉页脚保留。保存修改后，先预览实际执行格式，再确认发布。', 'Content fills mapped regions while the cover, sections and headers remain. Save changes, preview the execution plan, then publish.') }}</p>
     <p v-if="dirty" role="status">{{ L('有尚未保存的修改，请先保存草稿。', 'Save your changes before preparing a preview.') }}</p>
@@ -11,9 +12,13 @@
       :confirmed-sample-placeholder-ids="confirmedSamplePlaceholderIds"
       :semantic-ir="semanticIrOverride"
       :busy="busy"
+      :resolved-conflicts="resolvedConflicts"
+      :caption-policy="captionPolicy"
       @update:chapter-policy-mode="chapterPolicyMode = $event"
       @update:confirmed-sample-placeholder-ids="confirmedSamplePlaceholderIds = $event"
       @update:semantic-ir="semanticIrOverride = $event"
+      @update:resolved-conflicts="resolvedConflicts = $event"
+      @update:caption-policy="captionPolicy = $event"
     />
     <details v-if="conflicts.length"><summary>{{ L('选择存在差异的格式', 'Resolve observed variations') }} ({{ conflicts.length }})</summary>
       <label v-for="rule in conflicts" :key="rule.id" class="rule-choice">
@@ -129,6 +134,9 @@ const hasSemanticIr = computed(() => !!props.candidate?.definition?.extensions?.
 const chapterPolicyMode = ref(null)
 const confirmedSamplePlaceholderIds = ref([])
 const semanticIrOverride = ref(null)
+const captionPolicy = ref(null)
+const resolvedConflicts = ref({})
+const specSource = computed(() => props.candidate?.definition?.extensions?.spec_source || null)
 const L = (zh, en) => lang.value === 'zh' ? zh : en
 const busy = ref(false), error = ref(''), proposal = ref(null), selected = ref({})
 const accepted = ref(false), removeInstructions = ref(false), acceptObjects = ref(false), removeUnmatchedToc = ref(false)
@@ -199,7 +207,7 @@ function objectLabel(role) { return contentRoleLabel(role) }
 function fontLabel(p) { return `${p['font.eastAsia'] || ''} / ${p['font.ascii'] || ''} · ${valueLabel(p['font.size'] || {})} · ${L('行距', 'line')} ${valueLabel(p['paragraph.spacing.line'] || {})}` }
 function choose(id, value) { selected.value[id] = value; proposal.value = null; accepted.value = false }
 function invalidatePageNumber() { proposal.value = null; accepted.value = false }
-function confirmation() { return { expected_specification_sha256: props.template.writing_specification?.specification_sha256 || '', overrides: Object.fromEntries(Object.entries(selected.value).map(([k,v]) => [k,JSON.parse(v)])), confirmed_content_rule_ids: [...confirmedContentRules.value], confirmed_digit_font_rule_ids: [...confirmedDigitFontRules.value], inline_label_overrides: { ...inlineLabelOverrides.value }, body_page_number: bodyPageNumberEnabled.value ? { font: bodyPageNumberFont.value, size_pt: bodyPageNumberSize.value } : null, cover_pagination: coverPaginationEnabled.value ? { allowed_blank_offsets: coverBlankOffsets.value ? coverBlankOffsets.value.split(/[,，]/).map(value => Number(value.trim())).sort((a, b) => a - b) : [], require_boundary_new_page: coverBoundaryNewPage.value } : null, defense_date_field_key: defenseDateFieldKey.value, remove_unmatched_toc_entries: removeUnmatchedToc.value, preserve_manuscript_structure: preserveManuscriptStructure.value, chapter_policy_mode: chapterPolicyMode.value, confirmed_sample_placeholder_ids: [...confirmedSamplePlaceholderIds.value], semantic_ir: semanticIrOverride.value } }
+function confirmation() { return { expected_specification_sha256: props.template.writing_specification?.specification_sha256 || '', overrides: Object.fromEntries(Object.entries(selected.value).map(([k,v]) => [k,JSON.parse(v)])), confirmed_content_rule_ids: [...confirmedContentRules.value], confirmed_digit_font_rule_ids: [...confirmedDigitFontRules.value], inline_label_overrides: { ...inlineLabelOverrides.value }, body_page_number: bodyPageNumberEnabled.value ? { font: bodyPageNumberFont.value, size_pt: bodyPageNumberSize.value } : null, cover_pagination: coverPaginationEnabled.value ? { allowed_blank_offsets: coverBlankOffsets.value ? coverBlankOffsets.value.split(/[,，]/).map(value => Number(value.trim())).sort((a, b) => a - b) : [], require_boundary_new_page: coverBoundaryNewPage.value } : null, defense_date_field_key: defenseDateFieldKey.value, remove_unmatched_toc_entries: removeUnmatchedToc.value, preserve_manuscript_structure: preserveManuscriptStructure.value, chapter_policy_mode: chapterPolicyMode.value, confirmed_sample_placeholder_ids: [...confirmedSamplePlaceholderIds.value], semantic_ir: semanticIrOverride.value, caption_policy: captionPolicy.value, resolved_conflicts: { ...resolvedConflicts.value } } }
 async function prepare() {
   busy.value = true; error.value = ''; proposal.value = null
   try { proposal.value = props.candidate ? await prepareCandidateWritingProfile(props.candidate,confirmation()) : await proposeWritingProfile(props.template.id, confirmation()); accepted.value = removeInstructions.value = acceptObjects.value = false }
@@ -220,6 +228,8 @@ watch(() => [props.template.id, props.template.updated_at, props.dirty], () => {
   chapterPolicyMode.value = null
   confirmedSamplePlaceholderIds.value = []
   semanticIrOverride.value = null
+  captionPolicy.value = null
+  resolvedConflicts.value = {}
   confirmedContentRules.value = [...(props.template.source_execution?.confirmed_content_rule_ids || [])]
   confirmedDigitFontRules.value = [...(props.template.source_execution?.confirmed_digit_font_rule_ids || [])]
   inlineLabelOverrides.value = { ...(props.template.source_execution?.inline_label_overrides || {}) }
@@ -238,6 +248,7 @@ watch(() => [props.template.id, props.template.updated_at, props.dirty], () => {
 .profile-confirmation { border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 16px 0; }
 .profile-confirmation p { overflow-wrap: anywhere; }
 .published { color: var(--primary); }
+.spec-source-badge { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--surface-variant, #eef1f4); color: var(--on-surface-variant); margin: 4px 0; }
 .rule-choice { display: grid; gap: 6px; margin: 12px 0; }
 .rule-choice select { min-width: 0; max-width: 100%; }
 .execution-preview { margin-top: 16px; }

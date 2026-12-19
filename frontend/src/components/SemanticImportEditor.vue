@@ -10,10 +10,19 @@
 
     <section v-if="conflicts.length" class="conflicts-section" data-test="semantic-conflicts">
       <h4>{{ t('semanticImport.conflictsTitle') }} ({{ conflicts.length }})</h4>
-      <article v-for="conflict in conflicts" :key="conflict.code + conflict.title" class="conflict-card">
+      <article v-for="conflict in conflicts" :key="conflict.code + conflict.title" class="conflict-card" :data-test="'conflict-card-' + conflict.code">
         <strong>{{ conflict.title }}</strong>
         <p>{{ conflict.description }}</p>
         <p v-if="conflict.suggested_resolution" class="suggestion">{{ t('semanticImport.suggestedResolution') }}: {{ conflict.suggested_resolution }}</p>
+        <div v-if="conflict.spec_evidence || conflict.master_evidence" class="spec-master-compare" data-test="spec-master-compare">
+          <div class="evidence-col" data-test="spec-evidence-col"><span class="evidence-label">{{ t('semanticImport.specEvidenceLabel') }}</span><p>{{ conflict.spec_evidence || t('semanticImport.evidenceNone') }}</p></div>
+          <div class="evidence-col" data-test="master-evidence-col"><span class="evidence-label">{{ t('semanticImport.masterEvidenceLabel') }}</span><p>{{ conflict.master_evidence || t('semanticImport.evidenceNone') }}</p></div>
+          <div class="conflict-resolution" :data-test="'conflict-resolution-' + conflict.code">
+            <label class="policy-choice"><input type="radio" :name="'resolve-' + conflict.code" value="use_spec" :checked="resolvedConflictsLocal[conflict.code] === 'use_spec'" :disabled="busy" @change="setResolution(conflict.code, 'use_spec')" />{{ t('semanticImport.resolutionUseSpec') }}</label>
+            <label class="policy-choice"><input type="radio" :name="'resolve-' + conflict.code" value="use_master" :checked="resolvedConflictsLocal[conflict.code] === 'use_master'" :disabled="busy" @change="setResolution(conflict.code, 'use_master')" />{{ t('semanticImport.resolutionUseMaster') }}</label>
+            <label class="policy-choice"><input type="radio" :name="'resolve-' + conflict.code" value="acknowledge" :checked="resolvedConflictsLocal[conflict.code] === 'acknowledge'" :disabled="busy" @change="setResolution(conflict.code, 'acknowledge')" />{{ t('semanticImport.resolutionAcknowledge') }}</label>
+          </div>
+        </div>
       </article>
     </section>
 
@@ -24,6 +33,36 @@
         <span v-if="gap.blocking" class="blocking-tag">{{ t('semanticImport.blocking') }}</span>
         <p>{{ gap.description }}</p>
       </article>
+    </section>
+
+    <section v-if="captionPolicyLocal" class="caption-policy-section" data-test="caption-policy-selector">
+      <h4>{{ t('semanticImport.captionPolicyTitle') }}</h4>
+      <label class="rule-choice">{{ t('semanticImport.figurePatternLabel') }}
+        <select v-model="captionPolicyLocal.figure_pattern" :disabled="busy" data-test="figure-pattern-select">
+          <option v-for="opt in FIGURE_PATTERNS" :key="opt" :value="opt">{{ opt }}</option>
+        </select>
+      </label>
+      <label class="rule-choice">{{ t('semanticImport.tablePatternLabel') }}
+        <select v-model="captionPolicyLocal.table_pattern" :disabled="busy" data-test="table-pattern-select">
+          <option v-for="opt in TABLE_PATTERNS" :key="opt" :value="opt">{{ opt }}</option>
+        </select>
+      </label>
+      <label class="rule-choice">{{ t('semanticImport.separatorLabel') }}
+        <select v-model="captionPolicyLocal.separator" :disabled="busy" data-test="caption-separator-select">
+          <option value="space">{{ t('semanticImport.separatorSpace') }}</option>
+          <option value="one_character">{{ t('semanticImport.separatorOneCharacter') }}</option>
+          <option value="none">{{ t('semanticImport.separatorNone') }}</option>
+        </select>
+      </label>
+    </section>
+
+    <section v-if="tocModeValue" class="toc-mode-section" data-test="toc-mode-badge">
+      <h4>{{ t('semanticImport.tocModeTitle') }}</h4>
+      <span class="badge" data-test="toc-mode-value">{{ tocModeLabel }}</span>
+      <template v-if="secondaryTocLists.length">
+        <p>{{ t('semanticImport.secondaryTocListsTitle') }}</p>
+        <ul data-test="secondary-toc-lists"><li v-for="(item, idx) in secondaryTocLists" :key="idx">{{ item.heading }}</li></ul>
+      </template>
     </section>
 
     <section v-if="localIr" class="chapter-policy-section" data-test="chapter-policy-selector">
@@ -87,8 +126,10 @@ const props = defineProps({
   confirmedSamplePlaceholderIds: { type: Array, default: () => [] },
   semanticIr: { type: Object, default: null },
   busy: { type: Boolean, default: false },
+  resolvedConflicts: { type: Object, default: () => ({}) },
+  captionPolicy: { type: Object, default: null },
 })
-const emit = defineEmits(['update:chapterPolicyMode', 'update:confirmedSamplePlaceholderIds', 'update:semanticIr'])
+const emit = defineEmits(['update:chapterPolicyMode', 'update:confirmedSamplePlaceholderIds', 'update:semanticIr', 'update:resolvedConflicts', 'update:captionPolicy'])
 const { t } = useI18n()
 
 const extensions = computed(() => props.candidate?.definition?.extensions || {})
@@ -100,16 +141,38 @@ const conflicts = computed(() => extensions.value.conflicts_for_teacher || [])
 const gaps = computed(() => extensions.value.unsupported_gaps || [])
 const placeholderCandidates = computed(() => props.candidate?.admission_assessment?.sample_placeholder_candidates || [])
 
+const FIGURE_PATTERNS = ['图 {chapter}.{index}', '图 {chapter}-{index}', '图 {index}', 'Figure {chapter}.{index}', 'Figure {chapter}-{index}', 'Figure {index}']
+const TABLE_PATTERNS = ['表 {chapter}.{index}', '表 {chapter}-{index}', '表 {index}', 'Table {chapter}.{index}', 'Table {chapter}-{index}', 'Table {index}']
+const SEPARATORS = ['space', 'one_character', 'none']
+function defaultCaptionPolicy() { return { figure_pattern: '图 {chapter}.{index}', table_pattern: '表 {chapter}.{index}', separator: 'space' } }
+function cloneCaptionPolicy(value) {
+  const base = defaultCaptionPolicy()
+  if (!value || !FIGURE_PATTERNS.includes(value.figure_pattern)) return base
+  return {
+    figure_pattern: value.figure_pattern,
+    table_pattern: TABLE_PATTERNS.includes(value.table_pattern) ? value.table_pattern : base.table_pattern,
+    separator: SEPARATORS.includes(value.separator) ? value.separator : base.separator,
+  }
+}
+function sourceCaptionPolicy() { return props.captionPolicy || extensions.value.caption_policy || baseIr.value?.object_policies?.caption_policy }
+const tocModeValue = computed(() => extensions.value.toc_mode || baseIr.value?.toc_and_page_policy?.toc_mode || null)
+const tocModeLabel = computed(() => ({ word_field: t('semanticImport.tocModeWordField'), static_non_field: t('semanticImport.tocModeStaticNonField'), none: t('semanticImport.tocModeNone') }[tocModeValue.value] || ''))
+const secondaryTocLists = computed(() => extensions.value.secondary_toc_lists || [])
+
 function cloneIr(value) { return value ? JSON.parse(JSON.stringify(value)) : null }
 
 const localIr = ref(cloneIr(props.semanticIr || baseIr.value))
 const allRemovals = ref(localIr.value?.instruction_removals ? cloneIr(localIr.value.instruction_removals) : [])
 const excludedRemovalIds = ref(new Set())
+const captionPolicyLocal = ref(cloneCaptionPolicy(sourceCaptionPolicy()))
+const resolvedConflictsLocal = ref({ ...(props.resolvedConflicts || {}) })
 
 function resetFromCandidate() {
   localIr.value = cloneIr(props.semanticIr || baseIr.value)
   allRemovals.value = localIr.value?.instruction_removals ? cloneIr(localIr.value.instruction_removals) : []
   excludedRemovalIds.value = new Set()
+  captionPolicyLocal.value = cloneCaptionPolicy(sourceCaptionPolicy())
+  resolvedConflictsLocal.value = { ...(props.resolvedConflicts || {}) }
 }
 
 watch(() => props.candidate, resetFromCandidate)
@@ -121,6 +184,11 @@ function emitIr() {
 }
 
 watch(localIr, emitIr, { deep: true })
+watch(captionPolicyLocal, (value) => emit('update:captionPolicy', { ...value }), { deep: true })
+function setResolution(code, choice) {
+  resolvedConflictsLocal.value = { ...resolvedConflictsLocal.value, [code]: choice }
+  emit('update:resolvedConflicts', { ...resolvedConflictsLocal.value })
+}
 
 const chapterModeLocal = computed({
   get: () => props.chapterPolicyMode || localIr.value?.chapter_policy?.mode || 'dynamic_archetype',
@@ -189,6 +257,8 @@ const fallbackExplanation = computed(() => {
 onMounted(() => {
   emitIr()
   emit('update:chapterPolicyMode', chapterModeLocal.value)
+  emit('update:captionPolicy', { ...captionPolicyLocal.value })
+  emit('update:resolvedConflicts', { ...resolvedConflictsLocal.value })
 })
 </script>
 
@@ -254,5 +324,33 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   margin-top: 4px;
+}
+.spec-master-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+.evidence-col {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.evidence-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+.conflict-resolution {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.caption-policy-section,
+.toc-mode-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 </style>

@@ -232,4 +232,52 @@ describe('Templates', () => {
     expect(wrapper.get('[role="alert"]').text()).toContain('模板发布门禁未通过')
     wrapper.unmount()
   })
+
+  it('attaches an optional specification file to the parse request and displays the spec_source badge', async () => {
+    const base = templateCandidate()
+    const specCandidate = templateCandidate({
+      definition: { ...base.definition, extensions: { ...base.definition.extensions, spec_source: { filename: 'spec.pdf', sha256: 'abc', ext: '.pdf', char_count: 4200, truncated: false } } },
+    })
+    api.parseDocumentTemplate.mockResolvedValue(specCandidate)
+    const wrapper = mountTemplates()
+    await flushPromises()
+
+    const specInput = wrapper.get('[data-test="template-import-spec-file"]')
+    const specFile = new File(['spec'], 'spec.pdf')
+    Object.defineProperty(specInput.element, 'files', { value: [specFile] })
+    await specInput.trigger('change')
+    expect(wrapper.get('[data-test="template-spec-pick"]').text()).toContain('templates.specFileSelected')
+
+    const input = wrapper.get('[data-test="template-import-file"]')
+    const file = new File(['fixture'], specCandidate.filename)
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await flushPromises()
+
+    expect(api.parseDocumentTemplate).toHaveBeenCalledWith(file, specFile)
+    expect(wrapper.get('[data-test="spec-source-badge"]').text()).toContain('semanticImport.specSourceBadge')
+    wrapper.unmount()
+  })
+
+  it('removes the attached specification when cleared and omits it from the next parse request', async () => {
+    const wrapper = mountTemplates()
+    await flushPromises()
+    const specInput = wrapper.get('[data-test="template-import-spec-file"]')
+    const specFile = new File(['spec'], 'spec.pdf')
+    Object.defineProperty(specInput.element, 'files', { value: [specFile] })
+    await specInput.trigger('change')
+    expect(wrapper.find('[data-test="template-spec-file-clear"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="template-spec-file-clear"]').trigger('click')
+    expect(wrapper.find('[data-test="template-spec-file-clear"]').exists()).toBe(false)
+
+    const input = wrapper.get('[data-test="template-import-file"]')
+    const file = new File(['fixture'], 'master.docx')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await flushPromises()
+
+    expect(api.parseDocumentTemplate).toHaveBeenCalledWith(file)
+    wrapper.unmount()
+  })
 })

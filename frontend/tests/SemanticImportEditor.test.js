@@ -159,4 +159,56 @@ describe('SemanticImportEditor', () => {
     expect(payload.cover_slots[0].label).toBe('学生姓名')
     expect(payload.instruction_removals).toHaveLength(0)
   })
+
+  it('renders a spec-vs-master comparison and resolution selector when conflict evidence is present', async () => {
+    const candidate = baseCandidate({
+      extra: {
+        conflicts_for_teacher: [{ code: 'c1', title: '字号冲突', description: '规范书与母版字号不一致', node_ids: [], suggested_resolution: '', spec_evidence: '规范书要求小四号', master_evidence: '母版实测五号' }],
+      },
+    })
+    const wrapper = mount(SemanticImportEditor, { props: { candidate } })
+    const compare = wrapper.get('[data-test="spec-master-compare"]')
+    expect(compare.text()).toContain('规范书要求小四号')
+    expect(compare.text()).toContain('母版实测五号')
+    const resolution = wrapper.get('[data-test="conflict-resolution-c1"]')
+    const radios = resolution.findAll('input[type="radio"]')
+    await radios[1].setValue()
+    expect(lastEmitted(wrapper, 'update:resolvedConflicts')).toEqual({ c1: 'use_master' })
+    await radios[2].setValue()
+    expect(lastEmitted(wrapper, 'update:resolvedConflicts')).toEqual({ c1: 'acknowledge' })
+  })
+
+  it('does not render the comparison or resolution selector when a conflict lacks spec/master evidence', () => {
+    const candidate = baseCandidate({
+      extra: { conflicts_for_teacher: [{ code: 'c1', title: '冲突标题', description: '冲突描述', node_ids: [], suggested_resolution: '' }] },
+    })
+    const wrapper = mount(SemanticImportEditor, { props: { candidate } })
+    expect(wrapper.find('[data-test="spec-master-compare"]').exists()).toBe(false)
+  })
+
+  it('initializes caption policy with clean defaults from a blank candidate and emits updates on change', async () => {
+    const wrapper = mount(SemanticImportEditor, { props: { candidate: baseCandidate() } })
+    expect(wrapper.get('[data-test="figure-pattern-select"]').element.value).toBe('图 {chapter}.{index}')
+    expect(wrapper.get('[data-test="table-pattern-select"]').element.value).toBe('表 {chapter}.{index}')
+    expect(wrapper.get('[data-test="caption-separator-select"]').element.value).toBe('space')
+    await wrapper.get('[data-test="figure-pattern-select"]').setValue('Figure {chapter}-{index}')
+    await wrapper.get('[data-test="caption-separator-select"]').setValue('none')
+    expect(lastEmitted(wrapper, 'update:captionPolicy')).toEqual({ figure_pattern: 'Figure {chapter}-{index}', table_pattern: '表 {chapter}.{index}', separator: 'none' })
+  })
+
+  it('renders the toc_mode badge and secondary TOC lists when present', () => {
+    const candidate = baseCandidate({
+      extra: { toc_mode: 'static_non_field', secondary_toc_lists: [{ heading: '图目录', paragraph_path: '/p9' }, { heading: '表目录', paragraph_path: '/p10' }] },
+    })
+    const wrapper = mount(SemanticImportEditor, { props: { candidate } })
+    expect(wrapper.get('[data-test="toc-mode-value"]').text()).toBe('semanticImport.tocModeStaticNonField')
+    const items = wrapper.get('[data-test="secondary-toc-lists"]').findAll('li')
+    expect(items.map(li => li.text())).toEqual(['图目录', '表目录'])
+  })
+
+  it('does not render the toc_mode badge when toc_mode is absent (backward compatibility)', () => {
+    const candidate = baseCandidate({ ir: baseIr({ toc_and_page_policy: {} }) })
+    const wrapper = mount(SemanticImportEditor, { props: { candidate } })
+    expect(wrapper.find('[data-test="toc-mode-badge"]').exists()).toBe(false)
+  })
 })
