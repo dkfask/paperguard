@@ -246,6 +246,9 @@ def publish_writing_profile(tpl_id: str, request: ConfirmWritingProfile,
         raise HTTPException(status_code=409,detail="内容规则确认项与预览不同，请重新预览")
     if sorted(request.confirmed_digit_font_rule_ids) != sorted(published.source_execution.get("confirmed_digit_font_rule_ids") or []):
         raise HTTPException(status_code=409,detail="数字字体确认项与预览不同，请重新预览")
+    if sorted(request.confirmed_sample_placeholder_ids) != sorted(
+            item["node_id"] for item in published.source_execution.get("sample_placeholder_removals") or []):
+        raise HTTPException(status_code=409,detail="示例占位符确认项与预览不同，请重新预览")
     if {key: value.model_dump(mode="json") for key, value in request.inline_label_overrides.items()} != published.source_execution.get("inline_label_overrides", {}):
         raise HTTPException(status_code=409,detail="关键词标签与预览不同，请重新预览")
     if (request.body_page_number.model_dump(mode="json") if request.body_page_number else None) != published.source_execution.get("body_page_number"):

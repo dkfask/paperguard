@@ -21,7 +21,9 @@ from app.core.extract.xml_utils import NS, load_part, qn
 from app.models.template import DEFAULT_STYLES, PaperTemplate, TextStyle, SectionType
 from app.services.secret_store import _require_master_key
 
-PROFILE_VERSION = "word-master/6"
+LEGACY_PROFILE_VERSION = "word-master/6"
+PROFILE_VERSION = "word-master/7"
+SUPPORTED_PROFILE_VERSIONS = (LEGACY_PROFILE_VERSION, PROFILE_VERSION)
 
 
 class ProfileError(ValueError):
@@ -83,6 +85,9 @@ class ConfirmWritingProfile(BaseModel):
     remove_unmatched_toc_entries: bool = False
     preserve_manuscript_structure: bool = False
     proposal_id: str = ""
+    # Only explicit candidates the server detected in word/document.xml's
+    # body may be confirmed away; see app.services.sample_placeholders.
+    confirmed_sample_placeholder_ids: list[str] = Field(default_factory=list)
 
 
 def digest(value: Any) -> str:
@@ -113,7 +118,11 @@ def execution_basis(template: PaperTemplate) -> dict:
 def sign_profile(profile: dict) -> dict:
     result = {k: v for k, v in profile.items() if k not in {"signature", "profile_sha256"}}
     result["profile_sha256"] = digest(result)
-    result["signature"] = hmac.new(_require_master_key(), (PROFILE_VERSION + result["profile_sha256"]).encode(), hashlib.sha256).hexdigest()
+    # Bind to whatever version is actually stored, so an already-frozen
+    # word-master/6 profile keeps verifying identically once newly
+    # compiled profiles move on to word-master/7.
+    bound_version = result.get("compiler_version", PROFILE_VERSION)
+    result["signature"] = hmac.new(_require_master_key(), (bound_version + result["profile_sha256"]).encode(), hashlib.sha256).hexdigest()
     return result
 
 
@@ -162,7 +171,7 @@ def verify_profile(template: PaperTemplate, source: bytes | None) -> dict:
     profile = template.source_execution
     if not profile:
         raise ProfileError("此模板尚未确认母版填充与撰写规范")
-    if profile.get("compiler_version") != PROFILE_VERSION:
+    if profile.get("compiler_version") not in SUPPORTED_PROFILE_VERSIONS:
         raise ProfileError("模板执行配置版本已更新，请重新确认母版填充与撰写规范")
     calculated = sign_profile(profile)
     if not hmac.compare_digest(str(profile.get("signature", "")), calculated["signature"]) or profile.get("profile_sha256") != calculated["profile_sha256"]:
@@ -553,6 +562,10 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     body = root.find(qn("w:body"))
     if body is None:
         raise ProfileError("母版没有可填充正文")
+    from app.services.sample_placeholders import detect_sample_placeholder_candidates, validate_sample_placeholder_removals
+    sample_placeholder_candidates = detect_sample_placeholder_candidates(source)
+    confirmed_sample_placeholder_removals = validate_sample_placeholder_removals(
+        sample_placeholder_candidates, request.confirmed_sample_placeholder_ids)
     children = list(body)
     source_nodes = {n.path: n for n in spec.nodes if n.part == "word/document.xml"}
     cover_table_regions = {n.region for n in spec.nodes if n.role == "table_text" and n.details.get("in_cover")}
@@ -874,7 +887,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                "content_requirements": content_rules["review_requirements"],
                "new_object_policy": {"images": "fit_page_preserve_ratio", "tables": "fit_page_repeat_header",
                                      "origin": "explicitly_confirmed_layout_defaults"},
-               "body_properties": body_properties, "template_basis_sha256": digest(execution_basis(candidate))}
+               "body_properties": body_properties, "template_basis_sha256": digest(execution_basis(candidate)),
+               "sample_placeholder_removals": confirmed_sample_placeholder_removals}
     # Freeze mapped headings and the source TOC region. The Office worker
     # rebuilds its rows from the refreshed document instead of patching old runs.
     from app.services.office_layout import heading_matches

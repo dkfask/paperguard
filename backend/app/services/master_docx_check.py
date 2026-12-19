@@ -1080,6 +1080,21 @@ def inspect_master_output(data, project, template, source, report):
             source_root, root = load_part(original,"word/document.xml"), load_part(output,"word/document.xml")
             if any(n.getroottree().docinfo.doctype for n in (source_root,root)):
                 raise ValueError("DTD is forbidden")
+            sample_placeholder_removals = profile.get("sample_placeholder_removals") or []
+            if sample_placeholder_removals:
+                from app.services.sample_placeholders import find_sample_placeholder_nodes
+                leaked = [
+                    {"code": code, "location": node.getroottree().getpath(node)}
+                    for code, node in find_sample_placeholder_nodes(root)
+                    if not node.xpath(
+                        "ancestor::*[local-name()='sdt']"
+                        "[starts-with(*[local-name()='sdtPr']/*[local-name()='tag']/@*[local-name()='val'],'pg-region:')"
+                        " or starts-with(*[local-name()='sdtPr']/*[local-name()='tag']/@*[local-name()='val'],'pg-field:')]"
+                    )
+                ]
+                check("sample_placeholders_stripped", not leaked,
+                      "confirmed sample placeholder objects outside generated regions",
+                      expected="absent", actual=leaked)
             expected_block_names = {
                 block_bookmark_name(block.id, role).casefold()
                 for section in project.sections for block in section.paragraphs

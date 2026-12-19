@@ -47,12 +47,43 @@ def _apply_verified_profile(report: dict[str, Any], profile: dict[str, Any]) -> 
     findings = report["blockers"]
     report["unverified_findings"] = [item for item in findings if item["code"] in _PROFILE_DRAFT_FINDINGS]
     report["blockers"] = [item for item in findings if item["code"] not in _PROFILE_DRAFT_FINDINGS]
+    _apply_confirmed_sample_placeholder_removals(report, profile)
     blocked = bool(report["blockers"])
     report.update(
         status="blocked" if blocked else "office_review_required",
         can_use_for_draft=not blocked,
         source_profile_sha256=profile["profile_sha256"],
     )
+
+
+def _apply_confirmed_sample_placeholder_removals(report: dict[str, Any], profile: dict[str, Any]) -> None:
+    """Clear a hard blocker only when every instance detected in
+    word/document.xml for that code was explicitly teacher-confirmed. An
+    instance found elsewhere (headers, footers, ...) is out of scope for
+    this module and stays hard-blocked via its own, unrelated finding.
+    """
+    removals = profile.get("sample_placeholder_removals") or []
+    if not removals:
+        return
+    from app.services.sample_placeholders import CODE_CHART_NOT_MAPPED, CODE_EQUATION_OMML
+    confirmed_ids = {item["node_id"] for item in removals}
+    candidates = report.get("sample_placeholder_candidates") or []
+    cleared_codes = set()
+    for code in (CODE_EQUATION_OMML, CODE_CHART_NOT_MAPPED):
+        code_ids = {item["node_id"] for item in candidates if item["code"] == code}
+        if code_ids and code_ids <= confirmed_ids:
+            cleared_codes.add(code)
+    if not cleared_codes:
+        return
+    kept, resolved = [], []
+    for item in report["blockers"]:
+        if item["code"] in cleared_codes and item["path"] == "word/document.xml":
+            resolved.append({**item, "resolved_by": "teacher_confirmed_sample_placeholder_removal"})
+        else:
+            kept.append(item)
+    report["blockers"] = kept
+    if resolved:
+        report.setdefault("resolved_findings", []).extend(resolved)
 
 
 def _canonical_hash(value: Any) -> str:
@@ -278,6 +309,11 @@ def assess_template_definition(
                 "path": f"{style_path}.{issue['property']}",
             })
     blockers.extend(_source_findings(source_data, expected_source_sha256))
+    from app.services.sample_placeholders import detect_sample_placeholder_candidates
+    try:
+        sample_placeholder_candidates = detect_sample_placeholder_candidates(source_data) if source_data is not None else []
+    except Exception:
+        sample_placeholder_candidates = []
     if (isinstance(definition, TemplateDefinition)
             and definition.export_strategy != "legacy_adapter"
             and definition.anchors
@@ -334,6 +370,7 @@ def assess_template_definition(
         ],
         "blockers": blockers,
         "manual_checks": manual_checks,
+        "sample_placeholder_candidates": sample_placeholder_candidates,
         "can_use_for_draft": not blockers,
         "can_claim_compliant_delivery": False,
     }

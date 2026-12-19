@@ -389,6 +389,10 @@ def prepare_source(root, profile, meta=None):
     targets = [(field, root.xpath(field["path"], namespaces=ns)) for field in profile["fields"]]
     removals = [node for path in profile["removals"] for node in root.xpath(path, namespaces=ns)]
     toc_range = [node for path in profile.get("toc_range_paths", []) for node in root.xpath(path, namespaces=ns)]
+    # Resolved against the pristine tree above; strip before any later
+    # mutation (TOC rebuild, field fill, bookmarks) can shift positions.
+    from app.services.sample_placeholders import strip_confirmed_sample_placeholders
+    strip_confirmed_sample_placeholders(root, profile.get("sample_placeholder_removals") or [])
     toc_active = profile.get("toc_active", False)
     if toc_active and toc_range:
         parents = {node.getparent().getroottree().getpath(node.getparent()): node.getparent() for node in toc_range}
