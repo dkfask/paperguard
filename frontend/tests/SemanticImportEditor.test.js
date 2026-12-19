@@ -198,10 +198,10 @@ describe('SemanticImportEditor', () => {
 
   it('renders the toc_mode badge and secondary TOC lists when present', () => {
     const candidate = baseCandidate({
-      extra: { toc_mode: 'static_non_field', secondary_toc_lists: [{ heading: '图目录', paragraph_path: '/p9' }, { heading: '表目录', paragraph_path: '/p10' }] },
+      extra: { toc_mode: 'static_upgrade', secondary_toc_lists: [{ heading: '图目录', paragraph_path: '/p9' }, { heading: '表目录', paragraph_path: '/p10' }] },
     })
     const wrapper = mount(SemanticImportEditor, { props: { candidate } })
-    expect(wrapper.get('[data-test="toc-mode-value"]').text()).toBe('semanticImport.tocModeStaticNonField')
+    expect(wrapper.get('[data-test="toc-mode-value"]').text()).toBe('semanticImport.tocModeStaticUpgrade')
     const items = wrapper.get('[data-test="secondary-toc-lists"]').findAll('li')
     expect(items.map(li => li.text())).toEqual(['图目录', '表目录'])
   })

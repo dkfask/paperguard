@@ -156,7 +156,7 @@ function cloneCaptionPolicy(value) {
 }
 function sourceCaptionPolicy() { return props.captionPolicy || extensions.value.caption_policy || baseIr.value?.object_policies?.caption_policy }
 const tocModeValue = computed(() => extensions.value.toc_mode || baseIr.value?.toc_and_page_policy?.toc_mode || null)
-const tocModeLabel = computed(() => ({ word_field: t('semanticImport.tocModeWordField'), static_non_field: t('semanticImport.tocModeStaticNonField'), none: t('semanticImport.tocModeNone') }[tocModeValue.value] || ''))
+const tocModeLabel = computed(() => ({ word_field: t('semanticImport.tocModeWordField'), static_upgrade: t('semanticImport.tocModeStaticUpgrade'), none: t('semanticImport.tocModeNone') }[tocModeValue.value] || ''))
 const secondaryTocLists = computed(() => extensions.value.secondary_toc_lists || [])
 
 function cloneIr(value) { return value ? JSON.parse(JSON.stringify(value)) : null }

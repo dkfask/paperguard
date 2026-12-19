@@ -644,6 +644,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     semantic_instruction_removals: list[dict] = []
     semantic_digit_rule: dict | None = None
     semantic_caption_policy: dict | None = None
+    conflicts_by_code: dict[str, Any] = {}
     if request.semantic_ir is not None:
         try:
             semantic_ir = TemplateSemanticIR.model_validate(request.semantic_ir)
@@ -658,6 +659,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
         semantic_caption_policy = semantic_ir.object_policies.caption_policy.model_dump(mode="json")
         known_conflict_codes = {c.code for c in semantic_ir.conflicts_for_teacher}
+        conflicts_by_code = {c.code: c for c in semantic_ir.conflicts_for_teacher}
     else:
         known_conflict_codes = set()
     if request.resolved_conflicts:
@@ -673,7 +675,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     rules = {r.id: r for r in spec.rules}
     if set(request.overrides) - set(rules):
         raise ProfileError("覆盖项引用未知或过期的规则")
-    from app.services.digit_font_rules import review_digit_font_rules
+    from app.services.digit_font_rules import DIGIT_FONT, review_digit_font_rules
     digit_candidates = review_digit_font_rules(spec, semantic_rule=semantic_digit_rule)
     if len(digit_candidates) > 1:
         raise ProfileError("模板含多个数字字体要求，请先澄清规则来源")
@@ -1019,6 +1021,19 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                "sample_placeholder_removals": confirmed_sample_placeholder_removals,
                "semantic_cover_slots": semantic_cover_slots,
                "semantic_instruction_removals": semantic_instruction_removals}
+    # Phase P1-4a fix: a teacher's use_spec decision on the digit/Latin font
+    # conflict must actually drive the compiled profile, not just get stored.
+    # Only fills in when nothing else already set a rule -- an explicit
+    # confirmed_digit_font_rule_ids choice still wins.
+    if request.resolved_conflicts.get("digit_latin_font_mismatch") == "use_spec" and not profile["digit_font_rule"]:
+        spec_digit_conflict = conflicts_by_code.get("digit_latin_font_mismatch")
+        profile["digit_font_rule"] = {
+            "rule_id": "spec_conflict:digit_latin_font_mismatch",
+            "source_text": spec_digit_conflict.spec_evidence if spec_digit_conflict else "",
+            "source_node_ids": list(spec_digit_conflict.node_ids) if spec_digit_conflict else [],
+            "source_path": "", "source_part": "word/document.xml",
+            "font": DIGIT_FONT, "origin": "spec_conflict_resolution",
+        }
     # Freeze mapped headings and the source TOC region. The Office worker
     # rebuilds its rows from the refreshed document instead of patching old runs.
     from app.services.office_layout import heading_matches
@@ -1041,8 +1056,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         instructions.extend(node.get(qn("w:instr"), "") for node in paragraph.findall(".//"+qn("w:fldSimple")))
         if any(re.match(r"^\s*TOC(?:\s|$)", instruction, re.I) for instruction in instructions):
             toc_field_paragraphs.append(paragraph)
-    toc_mode = ("static_non_field" if any(n.role == "toc_entry" for n in spec.nodes) and not toc_field_paragraphs
-                else "none")
+    static_toc_entry_nodes = [n for n in spec.nodes if n.part == "word/document.xml" and n.role == "toc_entry"]
+    toc_mode = "none"
     primary_field_paragraphs = toc_field_paragraphs
     secondary_toc_lists: list[dict] = []
     if len(toc_field_paragraphs) > 1:
@@ -1056,18 +1071,42 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         else:
             raise ProfileError("模板包含多个目录域，当前版本要求一个主目录域")
     toc_active = bool(primary_field_paragraphs)
+    static_upgrade_attempt = False
+    toc_anchor = primary_field_paragraphs[0] if primary_field_paragraphs else None
     if toc_active:
         toc_mode = "word_field"
+    elif static_toc_entry_nodes:
+        # Phase P1-4b fix: a static (non-field) typed TOC must be rebuilt
+        # into a managed Word TOC field, or rejected fail-closed -- it must
+        # never be carried into a student export unchanged (stale entries /
+        # stale page numbers). Reuse the exact same contiguous-range and
+        # anchor-parent checks the live-field path already enforces below,
+        # anchored on the first typed TOC row instead of a field paragraph.
+        ordered_static_entries = sorted(
+            (n for n in static_toc_entry_nodes if n.path in source_order),
+            key=lambda n: source_order[n.path],
+        )
+        if not ordered_static_entries:
+            raise ProfileError("静态目录条目无法定位到正文，无法自动升级为动态目录域")
+        static_anchor_matches = root.xpath(ordered_static_entries[0].path, namespaces=ns)
+        if not static_anchor_matches:
+            raise ProfileError("静态目录条目无法定位到正文，无法自动升级为动态目录域")
+        toc_anchor = static_anchor_matches[0]
+        toc_active = True
+        toc_mode = "static_upgrade"
+        static_upgrade_attempt = True
     toc_range_paths = []
     toc_container_path = ""
     entry_order = source_order
     if toc_active:
         from app.services.office_layout import _accepted_toc_anchor_parent
-        anchor = primary_field_paragraphs[0]
+        anchor = toc_anchor
         parent = anchor.getparent()
         # Direct body paragraphs stay on the original index. A Word automatic
         # directory is the only extra container: its rows live in w:sdtContent.
         if not _accepted_toc_anchor_parent(parent, body):
+            if static_upgrade_attempt:
+                raise ProfileError("静态目录无法自动升级为动态目录域：目录区域必须位于正文主流程，当前模板结构暂不支持")
             raise ProfileError("目录域必须位于正文主流程，当前模板结构暂不支持")
         if parent is body:
             container_children = children
@@ -1178,11 +1217,22 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         raise ProfileError("母版正文图片存在不同对齐方式，请先明确统一图版规则")
     profile["image_alignment"] = image_alignments[0] if image_alignments else "center"
     from docx import Document
-    from app.services.table_borders import template_table_borders
+    from app.services.table_borders import default_table_borders, template_table_borders
     try:
         profile["table_borders"] = template_table_borders(Document(source_path))
     except ValueError as exc:
         raise ProfileError(str(exc)) from exc
+    # Phase P1-4a fix: use_spec on the table-border conflict must actually
+    # switch the compiled policy to three-line, not just get recorded.
+    if request.resolved_conflicts.get("table_border_style_mismatch") == "use_spec":
+        measured = profile["table_borders"]
+        if isinstance(measured, dict) and measured.get("policy") == "three_line":
+            weight = measured["outer"]
+        elif isinstance(measured, dict) and "top" in measured and measured["top"].get("style") not in (None, "nil", "none"):
+            weight = measured["top"]
+        else:
+            weight = default_table_borders()["top"]
+        profile["table_borders"] = {"policy": "three_line", "outer": weight, "inner": weight}
     object_style_keys = {"figure_caption": "figure_caption", "table_caption": "table_caption", "table_text": "table_cell"}
     profile["object_properties"] = {}
     header_cell_prefixes = _table_header_cell_prefixes(spec)
@@ -1209,10 +1259,26 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     from app.services.caption_numbering import resolve_caption_policy
     caption_specimen_texts = [n.text for n in spec.nodes if n.role in ("figure_caption", "table_caption")
                               and n.part == "word/document.xml" and not n.details.get("in_cover") and n.text.strip()]
+    # Phase P1-4a fix: a teacher's use_spec/use_master decision on the
+    # caption-numbering conflict must actually drive the resolved pattern.
+    semantic_figure_pattern = (semantic_caption_policy or {}).get("figure_pattern", "")
+    semantic_table_pattern = (semantic_caption_policy or {}).get("table_pattern", "")
+    caption_conflict_resolution = request.resolved_conflicts.get("caption_numbering_pattern_mismatch")
+    if caption_conflict_resolution == "use_master":
+        semantic_figure_pattern = semantic_table_pattern = ""
+    elif caption_conflict_resolution == "use_spec":
+        from app.services.template_dual_source import _CAPTION_NUMBERING_RE
+        spec_caption_conflict = conflicts_by_code.get("caption_numbering_pattern_mismatch")
+        spec_match = _CAPTION_NUMBERING_RE.search((spec_caption_conflict.spec_evidence or "") if spec_caption_conflict else "")
+        if not spec_match:
+            raise ProfileError("规范图表编号冲突缺少可解析的规范证据，无法采用规范格式")
+        spec_separator = spec_match.group(2)
+        semantic_figure_pattern = f"图 {{chapter}}{spec_separator}{{index}}"
+        semantic_table_pattern = f"表 {{chapter}}{spec_separator}{{index}}"
     profile["caption_policy"] = resolve_caption_policy(
         request.caption_policy,
-        (semantic_caption_policy or {}).get("figure_pattern", ""),
-        (semantic_caption_policy or {}).get("table_pattern", ""),
+        semantic_figure_pattern,
+        semantic_table_pattern,
         caption_specimen_texts,
     )
     from app.services.page_number_policy import compile_page_number_policy
@@ -1233,6 +1299,22 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     # they were shown, so a later replay cannot silently swap in a different
     # conflict list under the same resolution values.
     profile["resolved_spec_conflicts"] = dict(request.resolved_conflicts)
+    _conflict_effects = {
+        "table_border_style_mismatch": ("applied_three_line_table_borders", "kept_master_table_borders"),
+        "caption_numbering_pattern_mismatch": ("applied_spec_caption_pattern", "kept_master_caption_pattern"),
+        "digit_latin_font_mismatch": ("applied_spec_digit_font_rule", "kept_master_digit_font_rule"),
+    }
+    applied_conflict_resolutions = {}
+    for code, decision in request.resolved_conflicts.items():
+        use_spec_effect, use_master_effect = _conflict_effects.get(code, (None, None))
+        if decision == "use_spec":
+            effect = use_spec_effect or "acknowledged_no_automatic_application"
+        elif decision == "use_master":
+            effect = use_master_effect or "acknowledged_no_automatic_application"
+        else:
+            effect = "acknowledged_no_override"
+        applied_conflict_resolutions[code] = {"decision": decision, "effect": effect}
+    profile["applied_conflict_resolutions"] = applied_conflict_resolutions
     profile["spec_source_sha256"] = digest(sorted(known_conflict_codes)) if known_conflict_codes else ""
     profile["protected_document_sha256"] = freeze_protected_structure(root, profile)
     candidate.source_execution = sign_profile(profile)

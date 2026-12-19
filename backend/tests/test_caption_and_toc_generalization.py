@@ -350,18 +350,52 @@ def _build_static_toc_master(tmp_path):
     return path
 
 
-def test_static_toc_without_word_field_compiles_without_422(tmp_path, monkeypatch):
+def test_static_toc_without_word_field_upgrades_to_managed_toc_field(tmp_path, monkeypatch):
+    """Phase P1-4b: a clean static (non-field) typed TOC is upgraded into a
+    managed Word TOC field -- it must never be carried into a student export
+    unchanged (stale entries / stale page numbers)."""
     path = _build_static_toc_master(tmp_path)
     signed = _compile(tmp_path, path, remove_unmatched_toc_entries=True)
     profile = signed.source_execution
-    assert profile["toc_active"] is False
-    assert profile["toc_mode"] == "static_non_field"
+    assert profile["toc_active"] is True
+    assert profile["toc_mode"] == "static_upgrade"
+    assert profile["toc_range_paths"]
+    assert profile["toc_entries"] and profile["toc_entries"][0]["target_title"] == "第1章 绪论"
 
-    # Byte-for-byte render/office-refresh parity for a carried-forward static
-    # TOC region (and for a mocked, non-Office roundtrip) is tracked
-    # separately from this phase's actual scope: the compile-level contract
-    # below -- no 422, toc_active False, toc_mode recorded -- is what P1-4's
-    # frontend integrates against.
+
+def test_static_toc_upgrade_renders_rebuilt_entries_with_no_stale_master_strings(tmp_path, monkeypatch):
+    """A student renaming the one chapter on a static-TOC master must never
+    see the master's stale typed TOC row carried into their export."""
+    path = _build_static_toc_master(tmp_path)
+    signed = _compile(tmp_path, path, remove_unmatched_toc_entries=True)
+    grouped = _grouped(signed)
+    abstract_n, ch1_n, references_n = grouped["abstract"][0], grouped["heading1"][0], grouped["references"][0]
+    renamed_title = "第1章 学生自定义标题"
+    sections = [
+        ProjectSection(key=abstract_n.key, type="abstract", title=abstract_n.title,
+                       paragraphs=[ParagraphBlock(id="abs-p", text="学生摘要内容。")]),
+        ProjectSection(key=ch1_n.key, type="heading1", title=renamed_title,
+                       paragraphs=[ParagraphBlock(id="ch1-p", text="学生正文内容。")]),
+        ProjectSection(key=references_n.key, type="references", title=references_n.title,
+                       paragraphs=[ParagraphBlock(id="ref-p", text="[1] 学生文献。")]),
+    ]
+    project = WritingProject(id="proj-" + uuid.uuid4().hex, template_id=signed.id,
+                              meta={"title": "学生题目"}, sections=sections)
+    # The Office-dependent layout-refresh pass that resolves a live TOC
+    # field's final row text needs real Word/LibreOffice and is out of scope
+    # here; this test is about the renderer itself never carrying the
+    # master's stale typed TOC row into the export, which happens before
+    # that refresh step runs, so the refresh step is stubbed out instead of
+    # exercised.
+    monkeypatch.setattr(office_layout, "refresh_master_layout", lambda *a, **kw: None)
+    monkeypatch.setenv("PAPERGUARD_SERVER_LAYOUT", "1")
+    output = tmp_path / "output-static-upgrade.docx"
+    render_master_docx(project, signed, str(output), source_path=str(path))
+    with zipfile.ZipFile(output) as archive:
+        text = archive.read("word/document.xml").decode("utf-8", "ignore")
+    assert "目录将在发布时更新" in text
+    assert "第1章 绪论" not in text
+    assert renamed_title in text
 
 
 def _build_secondary_toc_master(tmp_path):
