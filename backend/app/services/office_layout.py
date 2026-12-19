@@ -865,7 +865,10 @@ def cover_pagination_result(profile, receipt):
         return None
     evidence = (receipt or {}).get("word_cover")
     if not isinstance(evidence, dict):
-        return {"ok": False, "reason": "缺少与成品绑定的 Word 封面分页证据"}
+        server_evidence = (receipt or {}).get("cover_evidence")
+        if isinstance(server_evidence, dict) and server_evidence.get("scope") == _SERVER_COVER_SCOPE:
+            return server_cover_pagination_result(policy, server_evidence)
+        return {"ok": False, "reason": "缺少与成品绑定的封面分页证据"}
     pages = evidence["pages"]
     def occupancy(row):
         if row["plain_text_candidate"] and evidence["plain_text_context"]:
@@ -913,6 +916,63 @@ def _remeasure_final_cover(path, deadline, profile, word, previous):
     if any(final.get(key) != previous.get(key) for key in
            ("word_version", "macos_version", "machine", "probe_sha256", "page_count", "plain_text_context", "boundary_bookmark", "boundary_page", "pages")):
         raise ProfileError("最终 Word 文件与封面分页证据不一致")
+
+
+_SERVER_COVER_SCOPE = "libreoffice_server_pdf_cover_pages_only"
+
+
+def _validated_server_cover_evidence(evidence, policy, pdf, source_sha256):
+    """Validate LibreOffice/PDF server cover-pagination evidence, fail closed.
+
+    Independent of the Word-native cover contract above: ``pdf`` is the
+    already-measured server probe for the rendered PDF (page_count and
+    extra_bookmarks positions) -- never native Word/macOS fields.
+    """
+    if policy is None:
+        if evidence is not None:
+            raise ProfileError("服务器封面分页证据包含未请求的规则")
+        return
+    if (not isinstance(evidence, dict) or evidence.get("scope") != _SERVER_COVER_SCOPE
+            or evidence.get("source_sha256") != source_sha256
+            or evidence.get("pdf_sha256") != pdf.get("pdf_sha256")
+            or evidence.get("page_count") != pdf.get("page_count")
+            or evidence.get("boundary_bookmark") != policy["boundary_bookmark"]
+            or type(evidence.get("boundary_page")) is not int
+            or not 1 <= evidence["boundary_page"] <= min(64, evidence.get("page_count", 0))):
+        raise ProfileError("服务器封面分页证据缺失、过期或环境不匹配")
+    positions = [item for item in (pdf.get("extra_bookmarks") or [])
+                 if isinstance(item, dict) and item.get("bookmark") == policy["boundary_bookmark"]]
+    if len(positions) != 1 or positions[0].get("physical_page") != evidence["boundary_page"]:
+        raise ProfileError("服务器封面分页与正文边界书签不一致")
+    pages = evidence.get("pages")
+    if not isinstance(pages, list) or len(pages) != evidence["boundary_page"]:
+        raise ProfileError("服务器封面逐页证据不完整")
+    for number, row in enumerate(pages, 1):
+        if (not isinstance(row, dict) or set(row) != {"page", "text_present", "has_image"}
+                or type(row.get("page")) is not int or row["page"] != number
+                or type(row.get("text_present")) is not bool
+                or type(row.get("has_image")) is not bool):
+            raise ProfileError("服务器封面逐页证据无效")
+
+
+def server_cover_pagination_result(policy, evidence):
+    """Evaluate the configured blank-page policy against verified server PDF evidence."""
+    def occupancy(row):
+        return "blank" if not row["text_present"] and not row["has_image"] else "content"
+    boundary_page = evidence["boundary_page"]
+    pages = evidence["pages"]
+    cover_pages = pages[:-1]
+    unexpected = [row["page"] for row in cover_pages if occupancy(row) == "blank"
+                  and boundary_page - row["page"] not in policy["allowed_blank_offsets"]]
+    reasons = []
+    if policy["require_boundary_new_page"] and boundary_page <= 1:
+        reasons.append("正文首标题未另起一页")
+    elif not any(occupancy(row) == "content" for row in cover_pages):
+        reasons.append("未检测到封面内容")
+    if unexpected:
+        reasons.append("封面存在未声明的空白页")
+    return {"ok": not reasons, "boundary_page": boundary_page, "unexpected_blank_pages": unexpected,
+            "allowed_blank_offsets": policy["allowed_blank_offsets"], "reason": "；".join(reasons)}
 
 
 def _measure_native_table_rows(path: Path, deadline: float, targets: list[dict]) -> dict | None:

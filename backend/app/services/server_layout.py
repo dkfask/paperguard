@@ -151,6 +151,41 @@ def _pdf_destinations(path: Path) -> tuple[int, dict[str, int]]:
     return len(reader.pages), result
 
 
+def _pdf_cover_pages(path: Path, boundary_page: int) -> list[dict]:
+    """Measure per-page text/image occupancy for pages before the cover boundary."""
+    reader = PdfReader(path)
+    if not 0 < boundary_page <= len(reader.pages):
+        raise ProfileError("服务器封面边界页无效")
+    pages = []
+    for index in range(boundary_page):
+        page = reader.pages[index]
+        text_present = bool((page.extract_text() or "").strip())
+        has_image = bool(page.images)
+        pages.append({"page": index + 1, "text_present": text_present, "has_image": has_image})
+    return pages
+
+
+def _measure_server_cover_evidence(pdf_path: Path, profile, positions: dict[str, int], page_count: int,
+                                    pdf_sha256: str, source_sha256: str) -> dict | None:
+    policy = layout._cover_policy(profile)
+    if policy is None:
+        return None
+    boundary_page = positions.get(policy["boundary_bookmark"])
+    if type(boundary_page) is not int:
+        raise ProfileError("服务器封面边界书签缺失")
+    pages = _pdf_cover_pages(pdf_path, boundary_page)
+    evidence = {"scope": layout._SERVER_COVER_SCOPE, "source_sha256": source_sha256, "pdf_sha256": pdf_sha256,
+                "page_count": page_count, "boundary_bookmark": policy["boundary_bookmark"],
+                "boundary_page": boundary_page, "pages": pages}
+    pdf_summary = {"pdf_sha256": pdf_sha256, "page_count": page_count,
+                   "extra_bookmarks": [{"bookmark": name, "physical_page": page} for name, page in positions.items()]}
+    layout._validated_server_cover_evidence(evidence, policy, pdf_summary, source_sha256)
+    result = layout.server_cover_pagination_result(policy, evidence)
+    if not result["ok"]:
+        raise ProfileError("封面分页不符合已确认的模板规则：" + result["reason"])
+    return evidence
+
+
 def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], directory: Path,
            toc_active: bool = True) -> dict:
     names = required_layout_bookmarks(project, profile)
@@ -194,13 +229,15 @@ def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], director
         measured_rows = [{"row": index, "start_page": after_positions[pair[0]], "end_page": after_positions[pair[1]]}
                          for index, pair in enumerate(table["markers"], 1)]
         measured_tables.append({"bookmark": target["bookmark"], "rows": measured_rows})
+    pdf_sha256 = hashlib.sha256((directory / "render/after.pdf").read_bytes()).hexdigest()
+    cover_evidence = _measure_server_cover_evidence(
+        directory / "render/after.pdf", profile, after_positions, after_pages, pdf_sha256,
+        hashlib.sha256(parts["word/document.xml"]).hexdigest())
     return {"page_count": after_pages, "extra_bookmarks": positions, "table_rows": {"tables": measured_tables},
-            "fonts": after["fonts"], "pdf_sha256": hashlib.sha256((directory / "render/after.pdf").read_bytes()).hexdigest()}
+            "fonts": after["fonts"], "pdf_sha256": pdf_sha256, "cover_evidence": cover_evidence}
 
 
 def refresh_server_layout(output_path: Path, project, profile) -> None:
-    if layout._cover_policy(profile) is not None:
-        raise ProfileError("服务器排版暂不能核验该模板的封面分页规则")
     toc_active = profile.get("toc_active", False)
     with zipfile.ZipFile(output_path) as archive:
         parts = {name: archive.read(name) for name in archive.namelist()}
@@ -260,13 +297,15 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
                    "dependency_sha256": json.loads(layout.DEPENDENCY.read_text())["sha256"],
                    "source_profile_sha256": profile["profile_sha256"], "project_content_hash": project_content_hash(project),
                    "document_manifest_sha256": manifest, "toc": layout._toc_state(rows) if toc_active else [],
-                   "page_count": measured["page_count"], "server_layout": measured}
+                   "page_count": measured["page_count"], "server_layout": measured,
+                   "cover_evidence": measured.get("cover_evidence")}
         receipt["signature"] = layout._mac(receipt, version)
         parts[layout.RECEIPT_PART] = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         final_dir = directory / "final-probe"
         final_dir.mkdir()
         final = _probe(parts, project, profile, rows, final_dir, toc_active)
-        if any(final[key] != measured[key] for key in ("page_count", "extra_bookmarks", "table_rows", "fonts")):
+        if (any(final[key] != measured[key] for key in ("page_count", "extra_bookmarks", "table_rows", "fonts"))
+                or final.get("cover_evidence") != measured.get("cover_evidence")):
             raise ProfileError("最终文件与服务器分页证据不一致")
         candidate = directory / "final.docx"
         _write_package(candidate, parts)
@@ -306,9 +345,13 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
             or receipt.get("dependency_sha256") != json.loads(layout.DEPENDENCY.read_text())["sha256"]
             or not isinstance(server, dict) or type(receipt.get("page_count")) is not int
             or not 1 <= receipt["page_count"] <= 500 or server.get("page_count") != receipt["page_count"]
-            or not re.fullmatch(r"[0-9a-f]{64}", str(server.get("pdf_sha256", "")))
-            or layout._cover_policy(profile) is not None):
+            or not re.fullmatch(r"[0-9a-f]{64}", str(server.get("pdf_sha256", "")))):
         raise ProfileError("服务器排版证据与当前文件或模板不一致")
+    cover_policy = layout._cover_policy(profile)
+    layout._validated_server_cover_evidence(receipt.get("cover_evidence"), cover_policy, server,
+                                             hashlib.sha256(parts["word/document.xml"]).hexdigest())
+    if cover_policy is not None and not layout.server_cover_pagination_result(cover_policy, receipt["cover_evidence"])["ok"]:
+        raise ProfileError("服务器封面分页证据表明排版不符合已确认的模板规则")
     names = required_layout_bookmarks(project, profile)
     targets = required_table_row_targets(project, profile)
     try:

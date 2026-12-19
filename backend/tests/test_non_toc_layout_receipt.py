@@ -254,17 +254,47 @@ def test_server_body_only_receipt_rejected_for_toc_active_template(server_body_o
         office_layout.verify_layout_receipt(data, project, toc_active_profile)
 
 
-def test_server_body_only_rejects_template_with_cover_policy(non_toc_package, monkeypatch):
-    from app.services import server_layout
+def test_server_body_only_rejects_cover_policy_on_non_toc_template(non_toc_package, monkeypatch):
+    """P1-3b: server-side cover_pagination measurement/verification (see
+    test_server_cover_pagination.py for the full compliant/non-compliant/
+    tampered matrix) requires a toc_active template, same as the existing
+    Word-native cover contract in office_layout._cover_policy -- a body-only
+    (toc_active=False) template configuring cover_pagination is still
+    rejected fail-closed, just from the shared policy validation rather
+    than from an unconditional server-side refusal."""
+    import io
+
+    from pypdf import PdfWriter
+
+    from app.services import office_layout, server_layout
 
     path, parts, profile, project = non_toc_package
     monkeypatch.setenv("PAPERGUARD_SERVER_LAYOUT", "1")
+
+    # A real (if minimal) one-page PDF naming the heading bookmark, so the
+    # probe's own pagination-stability checks converge before cover_policy's
+    # toc_active requirement is reached.
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.add_named_destination("PGHchapter1", 0)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    pdf_bytes = buffer.getvalue()
+
+    def roundtrip(source, directory, *, named_destinations=False):
+        assert named_destinations is True
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, directory / "updated.docx")
+        (directory / "before.pdf").write_bytes(pdf_bytes)
+        (directory / "after.pdf").write_bytes(pdf_bytes)
+
+    monkeypatch.setattr(office_layout, "_office_roundtrip", roundtrip)
     profile = {**profile, "cover_pagination": {"allowed_blank_offsets": [], "require_boundary_new_page": True,
                                                "boundary_key": "ch1", "boundary_bookmark": "PGHchapter1",
                                                "source": {"kind": "explicit_template_confirmation",
                                                           "source_sha256": profile.get("source_sha256"),
                                                           "specification_sha256": profile.get("specification_sha256")}}}
-    with pytest.raises(ProfileError):
+    with pytest.raises(ProfileError, match="封面分页规则与已确认模板不一致"):
         server_layout.refresh_server_layout(path, project, profile)
 
 

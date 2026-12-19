@@ -1076,6 +1076,7 @@ def inspect_master_output(data, project, template, source, report):
             item["unit"] = unit
         report["checks"].append(item)
     layout_receipt = None
+    profile = None
     try:
         profile = verify_profile(template, source)
         effective_headings, structure_edited = resolve_effective_headings(profile, project)
@@ -2060,7 +2061,7 @@ def inspect_master_output(data, project, template, source, report):
     report["check_count"]=len(report["checks"])
     report["passed_count"]=sum(c["status"]=="pass" for c in report["checks"])
     report["status"]="pass" if report["check_count"] and report["check_count"]==report["passed_count"] else "fail"
-    from app.services.output_acceptance import apply_1101_acceptance_contract
-    apply_1101_acceptance_contract(report)
+    from app.services.output_acceptance import apply_acceptance_contract
+    apply_acceptance_contract(report, profile=profile)
     _apply_master_layout_review_policy(report, layout_receipt)
     return report
