@@ -228,6 +228,12 @@ def three_line_table_borders_match(table_element, policy: dict) -> bool:
 
     Also rejects a table-level ``w:tblBorders`` that still declares a
     visible edge, since that could duplicate or contradict the cell rules.
+    A rendered table may legitimately have a different row count than the
+    template table the policy was observed from (e.g. a single-row student
+    table rendered from a multi-row master example); ``observe_three_line_
+    pattern_element`` always collapses a single-row table's header-separator
+    into its outer rule, so the expected shape here is collapsed the same
+    way before comparing, instead of literally against ``policy['inner']``.
     """
     tblprs = table_element.findall(qn('w:tblPr'))
     tblpr = tblprs[0] if len(tblprs) == 1 else None
@@ -238,7 +244,9 @@ def three_line_table_borders_match(table_element, policy: dict) -> bool:
             if node is not None and node.get(qn('w:val')) not in (None, 'nil', 'none'):
                 return False
     observed = observe_three_line_pattern_element(table_element)
-    return observed == {'policy': 'three_line', 'outer': policy['outer'], 'inner': policy['inner']}
+    row_count = len(table_element.findall(qn('w:tr')))
+    expected_inner = policy['outer'] if row_count == 1 else policy['inner']
+    return observed == {'policy': 'three_line', 'outer': policy['outer'], 'inner': expected_inner}
 
 
 def template_table_borders(document):

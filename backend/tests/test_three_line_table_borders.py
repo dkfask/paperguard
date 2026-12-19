@@ -73,6 +73,12 @@ def test_apply_three_line_single_row_collapses_inner_into_outer():
 
     observed = observe_three_line_pattern_element(table._tbl)
     assert observed == {'policy': 'three_line', 'outer': OUTER, 'inner': OUTER}
+    # A single-row rendered table legitimately collapses the header
+    # separator into the outer rule even though the policy it was rendered
+    # from (observed off a multi-row master table) keeps inner != outer;
+    # the strict re-verification must accept that collapse, not literally
+    # compare against policy['inner'].
+    assert three_line_table_borders_match(table._tbl, policy)
 
 
 def test_observe_table_borders_recognizes_three_line_cell_pattern():

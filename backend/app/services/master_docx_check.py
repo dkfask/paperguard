@@ -1895,31 +1895,35 @@ def inspect_master_output(data, project, template, source, report):
                             table=tables[0]; grid=table.findall(f"{qn('w:tblGrid')}/{qn('w:gridCol')}")
                             width=sum(int(c.get(qn("w:w"),"0")) for c in grid)/567
                             check("table_geometry",len(grid)==block.table.cols and abs(width-maximum_width)<.03 and all(abs(int(c.get(qn("w:w"),"0"))/567-maximum_width/block.table.cols)<.01 for c in grid),block.id)
-                            from app.services.table_borders import EDGES, default_table_borders, has_cell_border_overrides
+                            from app.services.table_borders import EDGES, default_table_borders, has_cell_border_overrides, three_line_table_borders_match
                             expected_borders = profile.get("table_borders") or (block.table.borders.model_dump() if block.table.borders else None) or default_table_borders()
                             tblprs = table.findall(qn("w:tblPr"))
                             tblpr = tblprs[0] if len(tblprs) == 1 else None
-                            border_sets = tblpr.findall(qn("w:tblBorders")) if tblpr is not None else []
-                            borders = border_sets[0] if len(border_sets) == 1 else None
-                            actual_borders = {}
-                            safe_borders = (borders is not None and not borders.attrib and not (borders.text or "").strip()
-                                            and len(borders) == len(EDGES))
-                            if borders is not None:
-                                for edge in EDGES:
-                                    found = borders.findall(qn("w:" + edge))
-                                    if len(found) == 1:
-                                        node = found[0]
-                                        safe_borders &= (set(node.attrib) == {qn("w:val"), qn("w:color"), qn("w:sz"), qn("w:space")}
-                                                         and not len(node) and not (node.text or "").strip())
-                                        actual_borders[edge] = {"style": node.get(qn("w:val")), "color": node.get(qn("w:color")),
-                                            "size": node.get(qn("w:sz")), "space": node.get(qn("w:space"))}
-                                    else:
-                                        safe_borders = False
-                            expected_xml_borders = {edge: {key: str(value) for key, value in rule.items()}
-                                                    for edge, rule in expected_borders.items()}
-                            check("table_borders", safe_borders and actual_borders == expected_xml_borders
-                                  and not has_cell_border_overrides(table),
-                                  block.id, expected=expected_xml_borders, actual=actual_borders)
+                            if isinstance(expected_borders, dict) and expected_borders.get("policy") == "three_line":
+                                check("table_borders", three_line_table_borders_match(table, expected_borders),
+                                      block.id, expected=expected_borders, actual="rendered cell border pattern")
+                            else:
+                                border_sets = tblpr.findall(qn("w:tblBorders")) if tblpr is not None else []
+                                borders = border_sets[0] if len(border_sets) == 1 else None
+                                actual_borders = {}
+                                safe_borders = (borders is not None and not borders.attrib and not (borders.text or "").strip()
+                                                and len(borders) == len(EDGES))
+                                if borders is not None:
+                                    for edge in EDGES:
+                                        found = borders.findall(qn("w:" + edge))
+                                        if len(found) == 1:
+                                            node = found[0]
+                                            safe_borders &= (set(node.attrib) == {qn("w:val"), qn("w:color"), qn("w:sz"), qn("w:space")}
+                                                             and not len(node) and not (node.text or "").strip())
+                                            actual_borders[edge] = {"style": node.get(qn("w:val")), "color": node.get(qn("w:color")),
+                                                "size": node.get(qn("w:sz")), "space": node.get(qn("w:space"))}
+                                        else:
+                                            safe_borders = False
+                                expected_xml_borders = {edge: {key: str(value) for key, value in rule.items()}
+                                                        for edge, rule in expected_borders.items()}
+                                check("table_borders", safe_borders and actual_borders == expected_xml_borders
+                                      and not has_cell_border_overrides(table),
+                                      block.id, expected=expected_xml_borders, actual=actual_borders)
                             alignment = tblpr.find(qn("w:jc")) if tblpr is not None else None
                             check("table_alignment", alignment is not None and alignment.get(qn("w:val")) == "center", block.id)
                             for row_index, row in enumerate(table.findall(qn("w:tr"))):

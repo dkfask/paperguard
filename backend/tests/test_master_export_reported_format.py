@@ -234,6 +234,41 @@ def test_template_explicitly_borderless_table_is_preserved(master, tmp_path):
     assert all(node.get(qn('w:val')) == 'nil' for node in generated)
 
 
+def test_three_line_body_table_is_rendered_and_strictly_checked(master, tmp_path):
+    """P0-1 item 1 end-to-end: a captioned 三线表 body table in the master is
+    detected as the three_line policy, rendered onto a (differently-sized)
+    generated table block with canonical cell borders, and strictly
+    re-verified by master.table_borders -- both on valid output and once
+    tampered."""
+    from tests.test_master_cover_label_visibility import _recompile
+    from tests.test_three_line_table_borders import INNER, OUTER, _build_three_line_table
+    doc = Document(master[0])
+    doc.add_paragraph('表1.1 正文表示例')
+    _build_three_line_table(doc)
+    doc.save(master[0])
+    case = _recompile(master)
+    assert case[1].source_execution['table_borders'] == {'policy': 'three_line', 'outer': OUTER, 'inner': INNER}
+    _add_objects(case)
+    data = rendered(case, tmp_path)
+    report = inspect(case, data)
+    assert report['status'] == 'pass', [c for c in report['checks'] if c['status'] == 'fail']
+    border_check = next(item for item in report['checks']
+                        if item['rule'] == 'master.table_borders' and item['object'] == 'visibility-table')
+    assert border_check['status'] == 'pass'
+
+    def tamper(root):
+        tables = root.xpath('.//w:sdt[w:sdtPr/w:tag[starts-with(@w:val, "pg-block:")]]//w:tbl', namespaces=NS)
+        last_cell = tables[0].findall(qn('w:tr'))[-1].findall(qn('w:tc'))[-1]
+        bottom = last_cell.find(f"{qn('w:tcPr')}/{qn('w:tcBorders')}/{qn('w:bottom')}")
+        bottom.set(qn('w:val'), 'nil')
+
+    tampered = inspect(case, rewrite(data, 'word/document.xml', tamper))
+    tampered_check = next(item for item in tampered['checks']
+                          if item['rule'] == 'master.table_borders' and item['object'] == 'visibility-table')
+    assert tampered_check['status'] == 'fail'
+    assert tampered['status'] == 'fail'
+
+
 def test_caption_binding_is_included_in_independent_import_inventory(tmp_path):
     from app.services.docx_import_inventory import inventory_docx_source, reconcile_docx_import
     image = io.BytesIO(); Image.new('RGB', (20, 10), 'white').save(image, format='PNG'); image.seek(0)
