@@ -104,6 +104,10 @@ class ConfirmWritingProfile(BaseModel):
     # conflict's own code. Validated below against the codes actually present
     # in semantic_ir.conflicts_for_teacher — never trusted as-is.
     resolved_conflicts: dict[str, Literal["use_spec", "use_master", "acknowledge"]] = Field(default_factory=dict)
+    # Phase P1-2: explicit figure/table caption numbering policy. Validated
+    # strictly (fail-closed) against app.services.caption_numbering's
+    # whitelist in compile_profile — never trusted as-is.
+    caption_policy: dict[str, str] | None = None
 
 
 def digest(value: Any) -> str:
@@ -594,6 +598,41 @@ def _compile_chapter_policy(headings: list[dict], request: ConfirmWritingProfile
     return {"mode": "dynamic_archetype", "archetypes": archetypes, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
 
 
+_PRIMARY_TOC_HEADINGS = {"目录", "contents"}
+_SECONDARY_TOC_HEADINGS = {"图目录", "插图目录", "表目录", "附表目录", "listoffigures", "listoftables"}
+
+
+def _nearest_preceding_heading_text(paragraph) -> str:
+    """Phase P1-2: find the nearest non-blank paragraph text before a TOC
+    field paragraph, walking out through an enclosing content control (a
+    Word automatic directory's only extra container) when exhausted."""
+    node = paragraph
+    while node is not None:
+        sibling = node.getprevious()
+        while sibling is not None:
+            if sibling.tag == qn("w:p"):
+                text = _text(sibling).strip()
+                if text:
+                    return text
+            sibling = sibling.getprevious()
+        parent = node.getparent()
+        if parent is None or parent.tag == qn("w:body"):
+            return ""
+        node = parent
+    return ""
+
+
+def _toc_field_kind(paragraph) -> str | None:
+    """Classify a Word TOC field paragraph as the primary directory or a
+    secondary figure/table list, from its nearest preceding heading text."""
+    heading = norm(_nearest_preceding_heading_text(paragraph))
+    if heading in _PRIMARY_TOC_HEADINGS:
+        return "primary"
+    if heading in _SECONDARY_TOC_HEADINGS:
+        return "secondary"
+    return None
+
+
 def compile_profile(template: PaperTemplate, source_path: Path, request: ConfirmWritingProfile, *, actor: str,
                     preserve_manuscript_heading_text: bool = False) -> PaperTemplate:
     if not request.accept_recommended or not request.accept_new_object_defaults:
@@ -604,6 +643,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     semantic_cover_slots: list[dict] = []
     semantic_instruction_removals: list[dict] = []
     semantic_digit_rule: dict | None = None
+    semantic_caption_policy: dict | None = None
     if request.semantic_ir is not None:
         try:
             semantic_ir = TemplateSemanticIR.model_validate(request.semantic_ir)
@@ -616,6 +656,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         semantic_cover_slots = resolve_semantic_cover_slots(semantic_ir, semantic_bundle)
         semantic_instruction_removals = resolve_semantic_instruction_removals(semantic_ir, semantic_bundle)
         semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
+        semantic_caption_policy = semantic_ir.object_policies.caption_policy.model_dump(mode="json")
         known_conflict_codes = {c.code for c in semantic_ir.conflicts_for_teacher}
     else:
         known_conflict_codes = set()
@@ -1000,17 +1041,29 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         instructions.extend(node.get(qn("w:instr"), "") for node in paragraph.findall(".//"+qn("w:fldSimple")))
         if any(re.match(r"^\s*TOC(?:\s|$)", instruction, re.I) for instruction in instructions):
             toc_field_paragraphs.append(paragraph)
-    if any(n.role == "toc_entry" for n in spec.nodes) and not toc_field_paragraphs:
-        raise ProfileError("检测到静态目录但没有 Word 目录域，无法可靠刷新页码；请先在 Word 中插入自动目录")
-    toc_active = bool(toc_field_paragraphs)
+    toc_mode = ("static_non_field" if any(n.role == "toc_entry" for n in spec.nodes) and not toc_field_paragraphs
+                else "none")
+    primary_field_paragraphs = toc_field_paragraphs
+    secondary_toc_lists: list[dict] = []
     if len(toc_field_paragraphs) > 1:
-        raise ProfileError("模板包含多个目录域，当前版本要求一个主目录域")
+        kinds = [_toc_field_kind(p) for p in toc_field_paragraphs]
+        primaries = [p for p, kind in zip(toc_field_paragraphs, kinds) if kind == "primary"]
+        secondaries = [p for p, kind in zip(toc_field_paragraphs, kinds) if kind == "secondary"]
+        if len(primaries) == 1 and len(secondaries) == len(toc_field_paragraphs) - 1:
+            primary_field_paragraphs = primaries
+            secondary_toc_lists = [{"heading": norm(_nearest_preceding_heading_text(p)),
+                                     "paragraph_path": p.getroottree().getpath(p)} for p in secondaries]
+        else:
+            raise ProfileError("模板包含多个目录域，当前版本要求一个主目录域")
+    toc_active = bool(primary_field_paragraphs)
+    if toc_active:
+        toc_mode = "word_field"
     toc_range_paths = []
     toc_container_path = ""
     entry_order = source_order
     if toc_active:
         from app.services.office_layout import _accepted_toc_anchor_parent
-        anchor = toc_field_paragraphs[0]
+        anchor = primary_field_paragraphs[0]
         parent = anchor.getparent()
         # Direct body paragraphs stay on the original index. A Word automatic
         # directory is the only extra container: its rows live in w:sdtContent.
@@ -1090,6 +1143,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             entry["style_id"] = toc_style_by_level[expected_level]
     profile["toc_entries"] = toc_entries
     profile["toc_active"] = toc_active
+    profile["toc_mode"] = toc_mode
+    profile["secondary_toc_lists"] = secondary_toc_lists
     profile["toc_style_ids"] = toc_style_ids
     profile["toc_style_by_level"] = toc_style_by_level
     profile["toc_font_requirements"] = sorted(toc_font_requirements)
@@ -1151,6 +1206,15 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     if set(request.overrides) - applied_rule_ids:
         ignored = [rules[item].property for item in sorted(set(request.overrides) - applied_rule_ids)]
         raise ProfileError("格式覆盖无法绑定到已识别区域：" + "、".join(ignored))
+    from app.services.caption_numbering import resolve_caption_policy
+    caption_specimen_texts = [n.text for n in spec.nodes if n.role in ("figure_caption", "table_caption")
+                              and n.part == "word/document.xml" and not n.details.get("in_cover") and n.text.strip()]
+    profile["caption_policy"] = resolve_caption_policy(
+        request.caption_policy,
+        (semantic_caption_policy or {}).get("figure_pattern", ""),
+        (semantic_caption_policy or {}).get("table_pattern", ""),
+        caption_specimen_texts,
+    )
     from app.services.page_number_policy import compile_page_number_policy
     with zipfile.ZipFile(io.BytesIO(source)) as archive:
         profile["body_page_number_policy"] = compile_page_number_policy(

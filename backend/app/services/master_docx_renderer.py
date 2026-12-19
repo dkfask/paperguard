@@ -206,8 +206,10 @@ def text_paragraph(text: str, properties: dict):
     return paragraph
 
 
-def caption_paragraph(prefix, caption, properties, one_character):
-    if not one_character or not caption:
+def caption_paragraph(prefix, caption, properties, gap="space"):
+    if gap == "none" or not caption:
+        return text_paragraph(f"{prefix}{caption}".rstrip(), properties)
+    if gap != "one_character":
         return text_paragraph(f"{prefix} {caption}".rstrip(), properties)
     from app.core.export.caption_format import set_one_character_gap_width
     paragraph = text_paragraph(prefix, properties)
@@ -831,17 +833,21 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                                      "paragraph.indent.left": {"value":0,"unit":"pt"},
                                      "paragraph.indent.right": {"value":0,"unit":"pt"}, "paragraph.keep_next": True})
                 nodes.append(copy.deepcopy(p))
-                caption = re.sub(r"^图\s*\d+(?:[.\-]\d+)*\s*", "", block.image.caption).strip()
-                one_character = profile.get("caption_number_title_gap", {}).get("figure_caption") == "one_character"
-                nodes.append(caption_paragraph(f"图 {chapter}.{figure}", caption, {**{k:v for k,v in profile["object_properties"]["figure_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["figure_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_lines":True}, one_character))
+                from app.services.caption_numbering import format_figure_caption, resolve_caption_gap, strip_figure_caption_prefix
+                caption = strip_figure_caption_prefix(block.image.caption)
+                caption_gap = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("figure_caption"))
+                caption_prefix = format_figure_caption(profile.get("caption_policy"), chapter, figure)
+                nodes.append(caption_paragraph(caption_prefix, caption, {**{k:v for k,v in profile["object_properties"]["figure_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["figure_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_lines":True}, caption_gap))
             elif block.type == BlockType.TABLE and block.table:
                 table_number += 1
                 data = block.table
                 if data.rows < 1 or data.cols < 1 or len(data.cells) != data.rows or any(len(row) != data.cols for row in data.cells):
                     raise ProfileError("表格行列与单元格数据不一致")
-                caption = re.sub(r"^表\s*\d+(?:[.\-]\d+)*\s*", "", data.caption).strip()
-                one_character = profile.get("caption_number_title_gap", {}).get("table_caption") == "one_character"
-                nodes.append(caption_paragraph(f"表 {chapter}.{table_number}", caption, {**{k:v for k,v in profile["object_properties"]["table_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["table_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_next":True,"paragraph.keep_lines":True}, one_character))
+                from app.services.caption_numbering import format_table_caption, resolve_caption_gap, strip_table_caption_prefix
+                caption = strip_table_caption_prefix(data.caption)
+                caption_gap = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("table_caption"))
+                caption_prefix = format_table_caption(profile.get("caption_policy"), chapter, table_number)
+                nodes.append(caption_paragraph(caption_prefix, caption, {**{k:v for k,v in profile["object_properties"]["table_caption"].items() if k != "paragraph.indent.hanging"},"paragraph.align":profile["object_properties"]["table_caption"].get("paragraph.align", "center"),"paragraph.indent.first_line":{"value":0,"unit":"character"},"paragraph.indent.left":{"value":0,"unit":"pt"},"paragraph.indent.right":{"value":0,"unit":"pt"},"paragraph.keep_next":True,"paragraph.keep_lines":True}, caption_gap))
                 table = scratch.add_table(rows=data.rows, cols=data.cols)
                 table.autofit = False
                 child(table._tbl.tblPr, "w:jc", val="center")

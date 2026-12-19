@@ -24,6 +24,10 @@ from app.services.references import (ReferenceInlineMappingError, reference_bloc
 from app.services.source_template_profile import (
     verify_profile, digest, commentless_source, package_manifest, resolve_effective_headings,
 )
+from app.services.caption_numbering import (
+    format_figure_caption, format_table_caption, gap_character, resolve_caption_gap,
+    strip_figure_caption_prefix, strip_table_caption_prefix,
+)
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -1947,9 +1951,9 @@ def inspect_master_output(data, project, template, source, report):
                             same_page, pages = _object_page_relation(block, layout_receipt)
                             check("figure_pagination", same_page, block.id,
                                   expected="image and caption on the same Word page", actual=pages)
-                        caption=re.sub(r"^图\s*\d+(?:[.\-]\d+)*\s*","",block.image.caption).strip()
-                        gap = "\u3000" if profile.get("caption_number_title_gap", {}).get("figure_caption") == "one_character" else " "
-                        check("figure_caption",len(nodes)==2 and paragraph_text(nodes[-1])==f"图 {chapter}.{figure}{gap}{caption}".rstrip(),block.id)
+                        caption=strip_figure_caption_prefix(block.image.caption)
+                        caption_gap_mode = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("figure_caption")); gap = gap_character(caption_gap_mode)
+                        caption_prefix = format_figure_caption(profile.get("caption_policy"), chapter, figure); check("figure_caption",len(nodes)==2 and paragraph_text(nodes[-1])==f"{caption_prefix}{gap}{caption}".rstrip(),block.id)
                         if len(nodes) == 2 and caption and gap == "\u3000":
                             from app.core.export.caption_format import has_one_character_gap_width
                             check("figure_caption_gap_width", has_one_character_gap_width(nodes[-1]), block.id,
@@ -2008,9 +2012,9 @@ def inspect_master_output(data, project, template, source, report):
                                   expected="no fixed or invalid direct row height")
                             check("table_style_row_height", _table_style_row_heights_allow_growth(table, styles_root), block.id,
                                   expected="no fixed or invalid inherited table-style row height")
-                        caption=re.sub(r"^表\s*\d+(?:[.\-]\d+)*\s*","",block.table.caption).strip()
-                        gap = "\u3000" if profile.get("caption_number_title_gap", {}).get("table_caption") == "one_character" else " "
-                        check("table_caption",len(nodes)==2 and paragraph_text(nodes[0])==f"表 {chapter}.{table_number}{gap}{caption}".rstrip() and nodes[-1].tag==qn("w:tbl"),block.id)
+                        caption=strip_table_caption_prefix(block.table.caption)
+                        caption_gap_mode = resolve_caption_gap(profile.get("caption_policy"), profile.get("caption_number_title_gap", {}).get("table_caption")); gap = gap_character(caption_gap_mode)
+                        caption_prefix = format_table_caption(profile.get("caption_policy"), chapter, table_number); check("table_caption",len(nodes)==2 and paragraph_text(nodes[0])==f"{caption_prefix}{gap}{caption}".rstrip() and nodes[-1].tag==qn("w:tbl"),block.id)
                         if len(nodes) == 2 and caption and gap == "\u3000":
                             from app.core.export.caption_format import has_one_character_gap_width
                             check("table_caption_gap_width", has_one_character_gap_width(nodes[0]), block.id,
