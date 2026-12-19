@@ -64,6 +64,48 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse") -> dict:
+    """Best-effort semantic compile: never raises, never blocks template parsing."""
+    from app.services.template_fact_bundle import build_template_fact_bundle
+    from app.services.template_llm_compiler import compile_template_ir
+    try:
+        bundle = build_template_fact_bundle(docx_bytes)
+    except Exception:
+        return {}
+    ai_completion = None
+    try:
+        resolved = ai_api._resolve_cfg(store, manager)
+    except Exception:
+        resolved = None
+    if resolved:
+        cfg, cfg_source = resolved
+
+        def ai_completion(messages: list[dict[str, str]]) -> str:
+            return ai_api._metered_chat(
+                store, manager, cfg, messages, 0.1,
+                action="template_semantic_compile", source=cfg_source, max_tokens=8000,
+            )
+    result = compile_template_ir(bundle, ai_completion=ai_completion)
+    return {
+        "semantic_ir": result.ir.model_dump(mode="json"),
+        "compiler_mode": result.compiler_mode,
+        "fallback_reason": result.fallback_reason,
+        "grounding_errors": list(result.grounding_errors),
+        "attempts": result.attempts,
+        "conflicts_for_teacher": [c.model_dump(mode="json") for c in result.ir.conflicts_for_teacher],
+        "unsupported_gaps": [g.model_dump(mode="json") for g in result.ir.unsupported_gaps],
+        "fact_nodes_summary": [
+            {"node_id": n.node_id, "kind": n.kind, "paragraph_index": n.paragraph_index,
+             "table_index": n.table_index, "row_index": n.row_index, "col_index": n.col_index,
+             "style_name": n.style_name, "run_colors": n.run_colors, "text": n.text[:80]}
+            for n in bundle.nodes
+            if (n.kind == "table_cell" and n.before_first_heading)
+            or (n.kind == "paragraph" and (n.is_heading_candidate or n.has_color_run))
+            or n.kind in {"callout", "comment", "placeholder"}
+        ],
+    }
+
+
 def get_store() -> Store:
     store = Store()
     seed_default_template(store)
@@ -392,6 +434,9 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
             scan_status="validated",
         )
         definition = candidate.definition.model_copy(update={"source_docx": source_docx})
+        semantic_result = _run_semantic_compile(stored_data, store, manager)
+        if semantic_result:
+            definition = definition.model_copy(update={"extensions": {**definition.extensions, **semantic_result}})
         from app.services.template_admission import assess_template_definition
         candidate = candidate.model_copy(update={
             "definition": definition,
@@ -517,6 +562,10 @@ def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
     if path is None or hashlib.sha256(path.read_bytes()).hexdigest() != bound.source_asset.checksum:
         raise HTTPException(status_code=409,detail="候选母版摘要变化，请重新导入")
     request = payload.confirmation
+    if request.semantic_ir is None:
+        inherited_semantic_ir = bound.definition.extensions.get("semantic_ir")
+        if inherited_semantic_ir is not None:
+            request = request.model_copy(update={"semantic_ir": inherited_semantic_ir})
     if payload.preview_only:
         request = request.model_copy(update={"accept_recommended":True,"accept_new_object_defaults":True,"remove_template_instructions":True})
     try:

@@ -1098,6 +1098,21 @@ def inspect_master_output(data, project, template, source, report):
                 check("sample_placeholders_stripped", not leaked,
                       "confirmed sample placeholder objects outside generated regions",
                       expected="absent", actual=leaked)
+            semantic_removals = [
+                r for r in (profile.get("semantic_instruction_removals") or [])
+                if r.get("part", "word/document.xml") == "word/document.xml"
+            ]
+            if semantic_removals:
+                output_ns = {k: v for element in root.iter() for k, v in element.nsmap.items() if k}
+                removal_leaks = [
+                    {"node_id": removal["node_id"], "location": removal["location"]}
+                    for removal in semantic_removals
+                    for node in root.xpath(removal["location"], namespaces=output_ns)
+                    if "".join(t.text or "" for t in node.findall(".//" + qn("w:t"))).strip()
+                ]
+                check("semantic_instructions_stripped", not removal_leaks,
+                      "grounded semantic instruction removal nodes",
+                      expected="absent", actual=removal_leaks)
             expected_block_names = {
                 block_bookmark_name(block.id, role).casefold()
                 for section in project.sections for block in section.paragraphs
@@ -1713,6 +1728,15 @@ def inspect_master_output(data, project, template, source, report):
                                     if k.startswith(("font.", "paragraph."))}
                         expected.update({k: v for k, v in paragraph_rules.items() if k.startswith("paragraph.")})
                         style(p, expected, field["key"], color_scope=content)
+            for slot in profile.get("semantic_cover_slots", []):
+                content = get("pg-semantic-field:" + slot["field_key"])
+                if content is None:
+                    if slot.get("required"):
+                        check("semantic_cover_slot_filled", False, slot["field_key"],
+                              expected="grounded cover slot rendered", actual="missing")
+                    continue
+                check("semantic_cover_slot_filled",
+                      paragraph_text(content) == project.meta.get(slot["field_key"], ""), slot["field_key"])
             expected_regions = [h["key"] for h in effective_headings if h["kind"]!="toc"]
             check("project_sections",[s.key for s in project.sections]==expected_regions,"project section order")
             sections = {s.key:s for s in project.sections}

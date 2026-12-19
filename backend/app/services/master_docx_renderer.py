@@ -434,6 +434,36 @@ def _place_dynamic_body_headings(body, profile, headings):
             headings[position] = {**heading, "index": heading["index"] + delta}
 
 
+def _apply_semantic_cover_slots(root, ns, profile, meta):
+    """Fill grounded ``semantic_cover_slots`` (word-master/7) alongside the
+    existing rule-based ``fields``; a template with none behaves identically.
+    """
+    for slot in profile.get("semantic_cover_slots", []):
+        matches = root.xpath(slot["location"], namespaces=ns)
+        if len(matches) != 1:
+            if slot.get("required"):
+                raise ProfileError("语义封面字段映射已失效")
+            continue
+        node = matches[0]
+        if slot["fill_mode"] == "cell_replace" and node.tag == qn("w:tc"):
+            paragraphs = node.findall(qn("w:p"))
+            if not paragraphs:
+                continue
+            paragraph = paragraphs[0]
+            for extra in paragraphs[1:]:
+                node.remove(extra)
+        elif node.tag == qn("w:p"):
+            paragraph = node
+        else:
+            continue
+        for child in list(paragraph):
+            if child.tag != qn("w:pPr"):
+                paragraph.remove(child)
+        value = "" if meta is None else str(meta.get(slot["field_key"], ""))
+        content = text_paragraph(value, {})
+        paragraph.append(control("pg-semantic-field:" + slot["field_key"], list(content)[1:]))
+
+
 def prepare_source(root, profile, meta=None, *, effective_headings=None, structure_edited=False):
     """Apply the approved editable boundaries; all other source nodes stay in order."""
     apply_page_layout(root, profile.get("policy_layout_overrides"))
@@ -447,6 +477,11 @@ def prepare_source(root, profile, meta=None, *, effective_headings=None, structu
         apply_properties(matches[0], override["properties"])
     targets = [(field, root.xpath(field["path"], namespaces=ns)) for field in profile["fields"]]
     removals = [node for path in profile["removals"] for node in root.xpath(path, namespaces=ns)]
+    removals += [
+        node for removal in profile.get("semantic_instruction_removals", [])
+        if removal.get("part", "word/document.xml") == "word/document.xml"
+        for node in root.xpath(removal["location"], namespaces=ns)
+    ]
     toc_range = [node for path in profile.get("toc_range_paths", []) for node in root.xpath(path, namespaces=ns)]
     # Resolved against the pristine tree above; strip before any later
     # mutation (TOC rebuild, field fill, bookmarks) can shift positions.
@@ -528,6 +563,7 @@ def prepare_source(root, profile, meta=None, *, effective_headings=None, structu
         value = "" if meta is None else str(meta.get(field["key"], ""))
         content = text_paragraph(value, field["properties"])
         paragraph.append(control("pg-field:" + field["key"], list(content)[1:]))
+    _apply_semantic_cover_slots(root, ns, profile, meta)
     headings = profile["headings"] if effective_headings is None else effective_headings
     if structure_edited:
         _place_dynamic_body_headings(body, profile, headings)

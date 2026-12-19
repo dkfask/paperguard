@@ -20,6 +20,9 @@ from app.core.extract.specification import extract_writing_specification, _text
 from app.core.extract.xml_utils import NS, load_part, qn
 from app.models.template import DEFAULT_STYLES, PaperTemplate, TextStyle, SectionType
 from app.services.secret_store import _require_master_key
+from app.services.semantic_ir_binding import resolve_semantic_cover_slots, resolve_semantic_instruction_removals
+from app.services.template_fact_bundle import build_template_fact_bundle
+from app.services.template_llm_compiler import TemplateSemanticIR, validate_ir_grounding
 
 LEGACY_PROFILE_VERSION = "word-master/6"
 PROFILE_VERSION = "word-master/7"
@@ -93,6 +96,10 @@ class ConfirmWritingProfile(BaseModel):
     # None lets the compiler default to "dynamic_archetype" when the master
     # has valid body heading archetypes.
     chapter_policy_mode: Literal["dynamic_archetype", "fixed"] | None = None
+    # Teacher-adjusted or accepted TemplateSemanticIR (template-semantic-ir/1).
+    # Re-validated and re-grounded against this source's own fact bundle
+    # below — never trusted as-is, whatever the client claims it contains.
+    semantic_ir: dict[str, Any] | None = None
 
 
 def digest(value: Any) -> str:
@@ -590,6 +597,21 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     from app.services.source_template_safety import audit_source_package
     raw_source = source_path.read_bytes()
     audit_source_package(raw_source)
+    semantic_cover_slots: list[dict] = []
+    semantic_instruction_removals: list[dict] = []
+    semantic_digit_rule: dict | None = None
+    if request.semantic_ir is not None:
+        try:
+            semantic_ir = TemplateSemanticIR.model_validate(request.semantic_ir)
+        except Exception as exc:
+            raise ProfileError(f"语义编译结果格式无效: {exc}") from exc
+        semantic_bundle = build_template_fact_bundle(raw_source)
+        semantic_errors = validate_ir_grounding(semantic_ir, semantic_bundle)
+        if semantic_errors:
+            raise ProfileError("语义编译结果接地校验失败: " + "; ".join(semantic_errors[:5]))
+        semantic_cover_slots = resolve_semantic_cover_slots(semantic_ir, semantic_bundle)
+        semantic_instruction_removals = resolve_semantic_instruction_removals(semantic_ir, semantic_bundle)
+        semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
     spec = extract_writing_specification(source_path)
     if request.expected_specification_sha256 != spec.specification_sha256:
         raise ProfileError("规范候选已变化，请重新读取后确认")
@@ -597,7 +619,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     if set(request.overrides) - set(rules):
         raise ProfileError("覆盖项引用未知或过期的规则")
     from app.services.digit_font_rules import review_digit_font_rules
-    digit_candidates = review_digit_font_rules(spec)
+    digit_candidates = review_digit_font_rules(spec, semantic_rule=semantic_digit_rule)
     if len(digit_candidates) > 1:
         raise ProfileError("模板含多个数字字体要求，请先澄清规则来源")
     candidate_ids = {item["rule_id"] for item in digit_candidates}
@@ -939,7 +961,9 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                "new_object_policy": {"images": "fit_page_preserve_ratio", "tables": "fit_page_repeat_header",
                                      "origin": "explicitly_confirmed_layout_defaults"},
                "body_properties": body_properties, "template_basis_sha256": digest(execution_basis(candidate)),
-               "sample_placeholder_removals": confirmed_sample_placeholder_removals}
+               "sample_placeholder_removals": confirmed_sample_placeholder_removals,
+               "semantic_cover_slots": semantic_cover_slots,
+               "semantic_instruction_removals": semantic_instruction_removals}
     # Freeze mapped headings and the source TOC region. The Office worker
     # rebuilds its rows from the refreshed document instead of patching old runs.
     from app.services.office_layout import heading_matches
