@@ -12,7 +12,7 @@ import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -88,6 +88,11 @@ class ConfirmWritingProfile(BaseModel):
     # Only explicit candidates the server detected in word/document.xml's
     # body may be confirmed away; see app.services.sample_placeholders.
     confirmed_sample_placeholder_ids: list[str] = Field(default_factory=list)
+    # Governs whether body chapters follow the master's H1/H2/H3 archetypes
+    # (students may rename/add/remove body chapters) or stay fully fixed.
+    # None lets the compiler default to "dynamic_archetype" when the master
+    # has valid body heading archetypes.
+    chapter_policy_mode: Literal["dynamic_archetype", "fixed"] | None = None
 
 
 def digest(value: Any) -> str:
@@ -534,6 +539,50 @@ def _automatic_heading_evidence(source: bytes, source_nodes: dict) -> tuple[dict
     return labels, uses, numbered_heading_indexes
 
 
+_BODY_HEADING_KINDS = ("heading1", "heading2", "heading3")
+
+
+def _majority_value(values):
+    values = list(values)
+    if not values:
+        return None
+    counts = Counter(json.dumps(v, sort_keys=True, ensure_ascii=False) for v in values)
+    return json.loads(counts.most_common(1)[0][0])
+
+
+def _compile_chapter_policy(headings: list[dict], request: ConfirmWritingProfile, automatic_headings: dict) -> dict:
+    """Derive the dynamic-vs-fixed body chapter policy from the master's headings.
+
+    Body chapters (heading1/heading2/heading3) become editable archetypes when
+    valid examples exist and the teacher did not force "fixed"; every other
+    role (cover, abstract, keywords, toc, references, acknowledgement,
+    appendix) always stays a fixed anchor.
+    """
+    body_heading_keys = [h["key"] for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    fixed_roles = sorted({h["kind"] for h in headings if h["kind"] not in _BODY_HEADING_KINDS})
+    archetypes = {}
+    for kind in _BODY_HEADING_KINDS:
+        entries = [h for h in headings if h["kind"] == kind]
+        if not entries:
+            continue
+        numbered = [e for e in entries if e["index"] in automatic_headings]
+        archetypes[kind] = {
+            "sample_key": entries[0]["key"],
+            "title_style_id": _majority_value(e["title_style_id"] for e in entries),
+            "properties": _majority_value(e["properties"] for e in entries),
+            "title_properties": _majority_value(e["title_properties"] for e in entries),
+            "separator_properties": _majority_value(e["separator_properties"] for e in entries),
+            "numbering": {
+                "automatic": bool(numbered),
+                "num_id": _majority_value(automatic_headings[e["index"]][1] for e in numbered) if numbered else None,
+            },
+        }
+    has_body_archetypes = "heading1" in archetypes
+    if request.chapter_policy_mode == "fixed" or not has_body_archetypes:
+        return {"mode": "fixed", "archetypes": {}, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
+    return {"mode": "dynamic_archetype", "archetypes": archetypes, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
+
+
 def compile_profile(template: PaperTemplate, source_path: Path, request: ConfirmWritingProfile, *, actor: str,
                     preserve_manuscript_heading_text: bool = False) -> PaperTemplate:
     if not request.accept_recommended or not request.accept_new_object_defaults:
@@ -586,8 +635,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         else:
             candidate.sections.append(slot)
         existing.add(evidence.role)
-    # Structure edits require a fresh mapping and therefore a new published version.
-    candidate.allow_structure_edit = False
+    # chapter_policy below decides allow_structure_edit once headings are known.
     prose = [n for n in spec.nodes if n.role == "body" and len(n.text.strip()) >= 80]
     body_properties = _majority(
         prose or [n for n in spec.nodes if n.role == "body" and n.text.strip()],
@@ -783,6 +831,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         raise ProfileError("模板需要至少一个明确的正文或表单区域")
     if set(request.inline_label_overrides) - {h["key"] for h in headings if h["inline"]}:
         raise ProfileError("关键词标签无法绑定到已识别区域")
+    chapter_policy = _compile_chapter_policy(headings, request, automatic_headings)
+    candidate.allow_structure_edit = chapter_policy["mode"] == "dynamic_archetype"
     # Resolve cover values without asking users to add programming placeholders.
     fields = []
     mapped_targets: dict[str, str] = {}
@@ -870,6 +920,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     profile = {"compiler_version": PROFILE_VERSION, "inline_content_format_version": "source-content-runs/1",
                "control_appearance":"hidden", "source_sha256": spec.source_sha256,
                "preserve_manuscript_structure": request.preserve_manuscript_structure,
+               "chapter_policy": chapter_policy,
                "specification_sha256": spec.specification_sha256, "confirmed_by": actor,
                "confirmed_at": datetime.now(timezone.utc).isoformat(), "headings": headings, "fields": fields,
                "cover_table_overrides": _cover_table_overrides(spec, request.overrides),
@@ -1147,3 +1198,65 @@ def paper_from_definition(template_id: str, version: str, definition) -> PaperTe
                          meta_fields=[MetaField(key=f["key"],label=f["label"],required=f.get("required",True)) for f in raw.get("fields",[]) if f.get("location","metadata")=="metadata"],
                          page_layout=raw.get("page_layout",{}),allow_structure_edit=raw.get("allow_structure_edit",True),
                          source_execution=raw.get("extensions",{}).get("source_execution",{}))
+
+
+def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool]:
+    """Return the (headings, structure_edited) pair the renderer and checker
+    must both use for this project under profile's chapter_policy.
+
+    word-master/6, an explicit "fixed" policy, or a project whose sections
+    still match profile["headings"] identically all take the exact existing
+    byte-identical fixed path.
+    """
+    headings = profile.get("headings", [])
+    policy = profile.get("chapter_policy") or {"mode": "fixed"}
+    project_sections = list(getattr(project, "sections", []) or [])
+
+    def kind_of(section):
+        value = section.type
+        return value.value if hasattr(value, "value") else value
+
+    comparable = [h for h in headings if h["kind"] != "toc"]
+
+    def project_matches_profile():
+        if len(project_sections) != len(comparable):
+            return False
+        return all(s.key == h["key"] and kind_of(s) == h["kind"] and s.title == h["title"]
+                   for s, h in zip(project_sections, comparable))
+
+    if policy.get("mode") != "dynamic_archetype" or project_matches_profile():
+        return headings, False
+
+    body_entries = [h for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    if not body_entries:
+        return headings, False
+    low = min(h["index"] for h in body_entries)
+    high = max(h["index"] for h in body_entries)
+    front = [h for h in headings if h["kind"] not in _BODY_HEADING_KINDS and h["index"] < low]
+    back = [h for h in headings if h["kind"] not in _BODY_HEADING_KINDS and h["index"] > high]
+    expected_fixed = [h for h in front + back if h["kind"] != "toc"]
+    project_fixed = [s for s in project_sections if kind_of(s) not in _BODY_HEADING_KINDS]
+    if (len(project_fixed) != len(expected_fixed)
+            or any(s.key != h["key"] or s.title != h["title"] for s, h in zip(project_fixed, expected_fixed))):
+        raise ProfileError("固定的前置/后置章节与母版不一致，无法确定动态章节边界")
+
+    archetypes = policy.get("archetypes", {})
+    dynamic = []
+    for section in project_sections:
+        kind = kind_of(section)
+        if kind not in _BODY_HEADING_KINDS:
+            continue
+        archetype = archetypes.get(kind)
+        if archetype is None:
+            raise ProfileError(f"母版缺少 {kind} 级标题样式，无法套用：{section.title}")
+        dynamic.append({
+            "key": section.key, "kind": kind, "title": section.title, "inline": False,
+            "display_label": section.title,
+            "properties": archetype["properties"], "title_properties": archetype["title_properties"],
+            "separator_properties": archetype["separator_properties"],
+            "title_overridden": False, "title_style_id": archetype["title_style_id"],
+            "title_style_source_node_id": "", "separator": "：",
+            "bookmark_name": "PGH" + hashlib.sha256(section.key.encode()).hexdigest()[:16],
+            "index": None, "archetype_kind": kind, "numbering": archetype.get("numbering", {}),
+        })
+    return front + dynamic + back, True

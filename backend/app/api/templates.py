@@ -553,7 +553,9 @@ def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
     preserve(compiled_version.definition.sections)
     bound.definition.sections=compiled_version.definition.sections
     bound.definition.styles = {key:StyleDefinition.model_validate(style.model_dump(mode="json")) for key,style in paper.styles.items()}
-    bound.definition.allow_structure_edit = False
+    # chapter_policy (word-master/7) may legitimately allow structure edits now;
+    # mirror the signed value instead of forcing the old always-fixed default.
+    bound.definition.allow_structure_edit = paper.allow_structure_edit
     bound.definition.extensions["source_execution"] = dict(paper.source_execution)
     if payload.preview_only:
         # A preview cannot be replayed as an approved publication.
