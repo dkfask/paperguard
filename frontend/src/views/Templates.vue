@@ -99,7 +99,7 @@
           </button>
           <button class="small" type="button" :disabled="importing" @click="pickImport">
             <span class="material-symbols-outlined" aria-hidden="true">upload_file</span>
-            {{ importing ? t('templates.aiRecognizing') : t('templates.importWord') }}
+            {{ importing ? t('templates.parsing') : t('templates.importWord') }}
           </button>
           <input ref="importInput" data-test="template-import-file" type="file" accept=".doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden @change="onImportPick" />
         <button v-if="importResult" type="button" class="small" @click="importOpen = true">{{ t('templates.importPreview') }}</button></div>

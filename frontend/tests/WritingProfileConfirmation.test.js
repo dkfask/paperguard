@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-vi.mock('../src/i18n', () => ({ useI18n: () => ({ lang: { value: 'zh' } }) }))
+vi.mock('../src/i18n', () => ({ useI18n: () => ({ lang: { value: 'zh' }, t: (key, params = {}) => (params && Object.keys(params).length ? `${key}:${JSON.stringify(params)}` : key) }) }))
 vi.mock('../src/api', () => ({ proposeWritingProfile: vi.fn(), publishWritingProfile: vi.fn(), prepareCandidateWritingProfile: vi.fn() }))
 import { proposeWritingProfile, publishWritingProfile, prepareCandidateWritingProfile } from '../src/api'
 import WritingProfileConfirmation from '../src/components/WritingProfileConfirmation.vue'
@@ -180,6 +180,27 @@ describe('writing profile publication', () => {
     expect(wrapper.get('[data-test="cover-pagination-preview"]').text()).toContain('摘要')
     await wrapper.get('[data-test="cover-boundary-new-page"]').setValue(false)
     expect(wrapper.find('[data-test="writing-profile-plan"]').exists()).toBe(false)
+  })
+  it('submits chapter policy, confirmed placeholders and edited semantic_ir for a candidate', async () => {
+    const candidate = {
+      candidate_id: 'candidate-1',
+      definition: { extensions: {
+        semantic_ir: { schema_version: 'template-semantic-ir/1', cover_slots: [], front_and_back_slots: [], chapter_policy: { mode: 'dynamic_archetype' }, instruction_removals: [], sample_placeholder_removals: [], object_policies: {}, toc_and_page_policy: {}, content_rules: [], conflicts_for_teacher: [], unsupported_gaps: [] },
+        compiler_mode: 'llm', fallback_reason: null, grounding_errors: [], attempts: 1,
+        conflicts_for_teacher: [], unsupported_gaps: [], fact_nodes_summary: [],
+      } },
+      admission_assessment: { sample_placeholder_candidates: [{ node_id: 'ph1', code: 'source_equation_omml', kind: 'equation_omml', part: 'word/document.xml', location: '/p1', paragraph_index: 1, preview: 'E=mc^2' }] },
+    }
+    const wrapper = mount(WritingProfileConfirmation, { props: { template, candidate } })
+    await wrapper.get('[data-test="chapter-policy-selector"] input[value="fixed"]').setValue()
+    await wrapper.get('[data-test="sample-placeholders"] input[type="checkbox"]').setValue(true)
+    prepareCandidateWritingProfile.mockResolvedValueOnce({ ...proposal, candidate })
+    await wrapper.get('[data-test="writing-profile-prepare"]').trigger('click'); await flushPromises()
+    expect(prepareCandidateWritingProfile).toHaveBeenCalledWith(candidate, expect.objectContaining({
+      chapter_policy_mode: 'fixed',
+      confirmed_sample_placeholder_ids: ['ph1'],
+      semantic_ir: expect.objectContaining({ chapter_policy: expect.objectContaining({ mode: 'fixed' }) }),
+    }))
   })
 
 })
