@@ -1352,7 +1352,7 @@ def inspect_master_output(data, project, template, source, report):
                 for marker in doc.xpath(".//w:bookmarkStart | .//w:bookmarkEnd", namespaces=NS):
                     if generated_marker(marker):
                         marker.getparent().remove(marker)
-                for content in doc.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]/w:sdtContent",namespaces=NS):
+                for content in doc.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",namespaces=NS):
                     for item in list(content):
                         content.remove(item)
                 if doc is actual_static:

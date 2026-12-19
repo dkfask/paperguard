@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict
 
+from app.api import ai as ai_api
 from app.auth import current_user, require_manager, require_template_manager
 from app.core.feature_flags import require_general_document_platform
 from app.core.extract.specification import extract_writing_specification, render_specification_markdown

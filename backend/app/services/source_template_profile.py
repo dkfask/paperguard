@@ -1171,7 +1171,7 @@ def freeze_protected_structure(root, profile, *, effective_headings=None, struct
         heading["page_box_cm"] = list(page_box(root,heading["index"]))
     prepared = prepare_source(copy.deepcopy(root),profile,
                                effective_headings=effective_headings, structure_edited=structure_edited)
-    for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]/w:sdtContent",namespaces=NS):
+    for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",namespaces=NS):
         for node in list(content):
             content.remove(node)
     if profile.get("toc_active"):
