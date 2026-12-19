@@ -22,7 +22,7 @@ from app.services import office_layout as layout
 from app.services.export_time_budget import check_export_budget
 from app.services.master_layout_anchors import required_layout_bookmarks, required_table_row_targets
 from app.services.project_versions import project_content_hash
-from app.services.source_template_profile import ProfileError, digest
+from app.services.source_template_profile import ProfileError, digest, resolve_effective_headings
 from app.services.word_native_layout import (
     WordNativeLayoutError, _directory_references, _validate_extra_bookmarks, _validate_table_targets,
 )
@@ -336,7 +336,8 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
                 or len({row.get("key") for row in toc if isinstance(row, dict)}) != len(toc)
                 or not expected.issubset({row.get("key") for row in toc if isinstance(row, dict)})):
             raise ProfileError("服务器目录证据不完整")
-        headings = {item["key"]: item for item in profile.get("headings", [])}
+        effective_headings, _ = resolve_effective_headings(profile, project)
+        headings = {item["key"]: item for item in effective_headings}
         for row, (bookmark, page) in zip(toc, refs):
             heading = headings.get(row.get("key"))
             if (not heading or row.get("target_title") != heading.get("title")

@@ -1132,14 +1132,21 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     return candidate
 
 
-def freeze_protected_structure(root, profile):
-    """Freeze fixed structure independently of all later student content."""
+def freeze_protected_structure(root, profile, *, effective_headings=None, structure_edited=False):
+    """Freeze fixed structure independently of all later student content.
+
+    When ``structure_edited`` is True, this recomputes the expected static
+    skeleton for the project's effective (renamed/added/removed) body
+    chapters instead of the frozen no-edit digest, so the checker can verify
+    the renderer applied exactly the same archetype-based structure.
+    """
     from app.services.master_docx_renderer import apply_page_layout, prepare_source, page_box
     root = copy.deepcopy(root)
     apply_page_layout(root, profile.get("policy_layout_overrides"))
     for heading in profile["headings"]:
         heading["page_box_cm"] = list(page_box(root,heading["index"]))
-    prepared = prepare_source(copy.deepcopy(root),profile)
+    prepared = prepare_source(copy.deepcopy(root),profile,
+                               effective_headings=effective_headings, structure_edited=structure_edited)
     for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]/w:sdtContent",namespaces=NS):
         for node in list(content):
             content.remove(node)
@@ -1249,6 +1256,7 @@ def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool
         archetype = archetypes.get(kind)
         if archetype is None:
             raise ProfileError(f"母版缺少 {kind} 级标题样式，无法套用：{section.title}")
+        sample = next((h for h in headings if h["key"] == archetype.get("sample_key")), None)
         dynamic.append({
             "key": section.key, "kind": kind, "title": section.title, "inline": False,
             "display_label": section.title,
@@ -1257,6 +1265,7 @@ def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool
             "title_overridden": False, "title_style_id": archetype["title_style_id"],
             "title_style_source_node_id": "", "separator": "：",
             "bookmark_name": "PGH" + hashlib.sha256(section.key.encode()).hexdigest()[:16],
+            "page_box_cm": sample.get("page_box_cm") if sample else None,
             "index": None, "archetype_kind": kind, "numbering": archetype.get("numbering", {}),
         })
     return front + dynamic + back, True

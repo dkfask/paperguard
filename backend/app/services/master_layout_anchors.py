@@ -5,6 +5,7 @@ import hashlib
 
 from app.models.project import BlockType
 from app.services.references import reference_block_text
+from app.services.source_template_profile import resolve_effective_headings
 
 
 def leading_blank_heading_blocks(heading, section, next_heading):
@@ -34,7 +35,8 @@ def required_layout_bookmarks(project, profile) -> list[str]:
     This follows the same section and block selection as the master renderer.
     Names, rather than manuscript text, are carried in the layout receipt.
     """
-    headings = [heading for heading in profile.get("headings", []) if heading.get("kind") != "toc"]
+    effective_headings, _ = resolve_effective_headings(profile, project)
+    headings = [heading for heading in effective_headings if heading.get("kind") != "toc"]
     by_key = {heading["key"]: heading for heading in headings}
     names = [heading.get("bookmark_name", "") for heading in headings]
     for section in project.sections:
@@ -50,7 +52,8 @@ def required_layout_bookmarks(project, profile) -> list[str]:
 
 def required_table_row_targets(project, profile) -> list[dict]:
     """Identify generated tables whose row locations require Word measurement."""
-    headings = {heading["key"] for heading in profile.get("headings", [])
+    effective_headings, _ = resolve_effective_headings(profile, project)
+    headings = {heading["key"] for heading in effective_headings
                 if heading.get("kind") != "toc"}
     targets = []
     for section in project.sections:

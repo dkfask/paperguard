@@ -31,7 +31,7 @@ from app.services.export_time_budget import (
 from app.services.master_layout_anchors import required_layout_bookmarks, required_table_row_targets
 from app.services.project_versions import project_content_hash
 from app.services.secret_store import _require_master_key
-from app.services.source_template_profile import ProfileError, digest, package_manifest
+from app.services.source_template_profile import ProfileError, digest, package_manifest, resolve_effective_headings
 
 WORKER = Path(__file__).with_name("office_worker") / "PaperGuardLayout.java"
 DEPENDENCY = WORKER.with_name("dependency.json")
@@ -178,6 +178,7 @@ def _font_name(value):
 
 def _required_fonts(project,profile,parts):
     values=set(profile.get("toc_font_requirements", []))
+    effective_headings, _ = resolve_effective_headings(profile, project)
     if profile.get("body_page_number"):
         values.add(profile["body_page_number"]["font"])
     digit_rule = profile.get("digit_font_rule")
@@ -185,7 +186,7 @@ def _required_fonts(project,profile,parts):
         root = etree.fromstring(parts["word/document.xml"])
         styles = etree.fromstring(parts["word/styles.xml"]) if "word/styles.xml" in parts else None
         numbering = etree.fromstring(parts["word/numbering.xml"]) if "word/numbering.xml" in parts else None
-        for heading in profile["headings"]:
+        for heading in effective_headings:
             if heading.get("kind") not in HEADING_KINDS:
                 continue
             marks = root.xpath(".//w:bookmarkStart[@w:name=$name]", namespaces=NS,
@@ -206,7 +207,7 @@ def _required_fonts(project,profile,parts):
         if not isinstance(styles, dict) or not isinstance(styles.get(role), dict):
             raise ProfileError("图表样式缺失，无法核验字体")
         add(text, styles[role])
-    for heading in profile["headings"]:
+    for heading in effective_headings:
         section=next((s for s in project.sections if s.key==heading["key"]),None)
         if section:
             for block in section.paragraphs:
@@ -300,14 +301,14 @@ def _match_heading(label, headings, required):
     return exact or candidates
 
 
-def _read_toc(path: Path, profile, *, allow_server_style_aliases: bool = False):
+def _read_toc(path: Path, profile, project=None, *, allow_server_style_aliases: bool = False):
     with zipfile.ZipFile(path) as archive:
         root=load_part(archive,"word/document.xml")
         styles=load_part(archive,"word/styles.xml")
     body=root.find(qn("w:body"))
     _remove_toc_field_controls(body,profile.get("toc_style_ids",[]))
     names={n.get(qn("w:styleId")):n.find(qn("w:name")).get(qn("w:val"),n.get(qn("w:styleId"),"")) if n.find(qn("w:name")) is not None else n.get(qn("w:styleId"),"") for n in styles.findall(qn("w:style"))}
-    headings=profile.get("headings",[])
+    headings = profile.get("headings", []) if project is None else resolve_effective_headings(profile, project)[0]
     required={entry["target_key"]:entry for entry in profile.get("toc_entries",[])}
     heading_order={heading["key"]:index for index,heading in enumerate(headings)}
     rows=[]
@@ -429,7 +430,7 @@ _NATIVE_TOC_ATTRIBUTES = {
      "{http://www.w3.org/XML/1998/namespace}space"}
 
 
-def _word_generated_toc_rows(parts, updated: bytes, profile, scratch: Path):
+def _word_generated_toc_rows(parts, updated: bytes, profile, scratch: Path, project):
     """Extract validated TOC rows only, retaining the original package/styles."""
     from app.services.source_template_safety import audit_generated_package
 
@@ -473,17 +474,18 @@ def _word_generated_toc_rows(parts, updated: bytes, profile, scratch: Path):
     with zipfile.ZipFile(scratch, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in isolated_parts.items():
             archive.writestr(name, data)
-    rows, _ = _read_toc(scratch, profile)
+    rows, _ = _read_toc(scratch, profile, project)
     visible = [p for p in paragraphs if p.xpath(".//w:t[normalize-space(.)]", namespaces=NS)]
     if len(rows) != len(visible) or len({row["key"] for row in rows}) != len(rows):
         raise ProfileError("Word 目录含有重复、未识别或未确认的目录项")
     return rows
 
 
-def _source_toc_state(root,profile):
+def _source_toc_state(root,profile,project=None):
     # Return None until the initial stale/static rows have been replaced.
     try:
         body=root.find(qn("w:body"))
+        effective_headings = profile.get("headings", []) if project is None else resolve_effective_headings(profile, project)[0]
         style_levels={str(style):int(level) for level,style in profile.get("toc_style_by_level",{}).items()}
         style_levels.update({str(style):int(level) for level,style in profile.get("toc_style_by_level",{}).items() if str(level).isdigit()})
         rows=[]
@@ -500,7 +502,7 @@ def _source_toc_state(root,profile):
             if not match:return None
             label=text[:match.start()].rstrip(" .\t\u2026·")
             anchors=paragraph.xpath(".//w:hyperlink/@w:anchor",namespaces=NS)
-            bookmark_map={heading.get("bookmark_name"):heading for heading in profile.get("headings",[]) if heading.get("bookmark_name")}
+            bookmark_map={heading.get("bookmark_name"):heading for heading in effective_headings if heading.get("bookmark_name")}
             if len(anchors)!=1 or anchors[0] not in bookmark_map:continue
             heading=bookmark_map[anchors[0]]
             if not heading_matches(label,heading["title"]):return None
@@ -1008,7 +1010,7 @@ def _validated_layout_bookmarks(rows, expected_names: list[str], page_count: int
 
 
 def _native_word_toc(parts, profile, rows, directory: Path, write, deadline: float,
-                     extra_bookmarks: list[str]):
+                     extra_bookmarks: list[str], project):
     """Bind TOC caches to Word's stable logical pages, then remeasure them."""
     from app.services.word_native_layout import WordNativeLayoutError, update_word_directory_cache
     target_names = [row["bookmark"] for row in rows]
@@ -1031,7 +1033,7 @@ def _native_word_toc(parts, profile, rows, directory: Path, write, deadline: flo
                     or not measurement.get("pagination_stable")):
                 raise ProfileError("Word 目录分页与已确认章节不匹配")
         if measurement.get("toc_matches"):
-            final_state = _source_toc_state(etree.fromstring(parts["word/document.xml"]), profile)
+            final_state = _source_toc_state(etree.fromstring(parts["word/document.xml"]), profile, project)
             if not final_state or [row["key"] for row in final_state] != [row["key"] for row in rows]:
                 raise ProfileError("Word 目录页码更新后章节结构发生变化")
             if [row["page"] for row in final_state] != [row.get("cached_page") for row in actual]:
@@ -1130,7 +1132,7 @@ def _refresh_master_layout_native(output_path: Path, project, profile):
             except (WordNativeLayoutError, OSError) as exc:
                 raise ProfileError("Word 目录更新失败：" + str(exc)) from exc
             check_export_budget()
-            rows = _word_generated_toc_rows(parts, updated, profile, directory / "toc-only.docx")
+            rows = _word_generated_toc_rows(parts, updated, profile, directory / "toc-only.docx", project)
             _replace_toc_rows(parts, rows, profile)
             content_types = etree.fromstring(parts["[Content_Types].xml"], safe_xml_parser())
             if not any(node.get("Extension") == "json" for node in content_types):
@@ -1138,7 +1140,7 @@ def _refresh_master_layout_native(output_path: Path, project, profile):
                                  Extension="json", ContentType="application/json")
             parts["[Content_Types].xml"] = etree.tostring(content_types, xml_declaration=True,
                                                             encoding="UTF-8", standalone=True)
-            final_state, word = _native_word_toc(parts, profile, rows, directory, write, deadline, extra_bookmarks)
+            final_state, word = _native_word_toc(parts, profile, rows, directory, write, deadline, extra_bookmarks, project)
             candidate = directory / "word-layout-candidate.docx"
             candidate_data = candidate.read_bytes()
             if hashlib.sha256(candidate_data).hexdigest() != word.get("source_sha256"):
@@ -1239,7 +1241,7 @@ def _refresh_master_layout(output_path: Path,project,profile):
             _office_roundtrip(input_path,run)
             check_export_budget()
             before,after=_pdf_state(run/"before.pdf"),_pdf_state(run/"after.pdf")
-            rows,_=_read_toc(run/"updated.docx",profile)
+            rows,_=_read_toc(run/"updated.docx",profile,project)
             # The layout engine may create character styles (e.g. IndexLink)
             # absent from the master. Resolve them from the measured document,
             # then flatten them onto the copied TOC runs; never import styles
@@ -1249,7 +1251,7 @@ def _refresh_master_layout(output_path: Path,project,profile):
             values=_toc_state(rows)
             current_root=etree.fromstring(parts["word/document.xml"])
             has_placeholder=bool(current_root.xpath(".//w:sdtPr/w:tag[@w:val='pg-toc:placeholder']",namespaces=NS))
-            current=None if has_placeholder else _source_toc_state(current_root,profile)
+            current=None if has_placeholder else _source_toc_state(current_root,profile,project)
             before_layout=(before["page_count"],before["destinations"])
             after_layout=(after["page_count"],after["destinations"])
             converged=(current is not None and current==values and before_layout==after_layout and previous_layout==after_layout)
@@ -1277,7 +1279,7 @@ def _refresh_master_layout(output_path: Path,project,profile):
         deadline = time.monotonic() + remaining_export_seconds(_NATIVE_LAYOUT_STAGE_SECONDS)
         extra_bookmarks = required_layout_bookmarks(project, profile)
         final_state, word = _native_word_toc(parts, profile, final_rows, directory, write, deadline,
-                                             extra_bookmarks)
+                                             extra_bookmarks, project)
         table_targets = required_table_row_targets(project, profile)
         table_evidence = _measure_table_evidence(directory / "word-layout-candidate.docx", deadline,
                                                  table_targets, word)
@@ -1381,7 +1383,8 @@ def verify_layout_receipt(data,project,profile):
         expected_keys={e["target_key"] for e in profile.get("toc_entries",[])}
         if len(keys)!=len(toc) or len(keys)!=len(set(keys)) or not expected_keys.issubset(set(keys)):
             raise ProfileError("目录排版证据不完整或包含重复章节")
-        heading_by_key={h["key"]:h for h in profile.get("headings",[])}
+        effective_headings, _ = resolve_effective_headings(profile, project)
+        heading_by_key={h["key"]:h for h in effective_headings}
         for row in toc:
             heading=heading_by_key.get(row.get("key"))
             if not heading or row.get("target_title")!=heading.get("title") or row.get("bookmark")!=heading.get("bookmark_name") or not re.fullmatch(r"[1-9][0-9]*|[ivxlcdmIVXLCDM]+",str(row.get("page",""))):

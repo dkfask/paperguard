@@ -21,7 +21,9 @@ from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, numbering_f
 from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
 from app.services.references import (ReferenceInlineMappingError, reference_block_text, reference_inline_runs,
                                      reference_number_for, uses_sequential_reference_numbering)
-from app.services.source_template_profile import verify_profile, digest, commentless_source, package_manifest
+from app.services.source_template_profile import (
+    verify_profile, digest, commentless_source, package_manifest, resolve_effective_headings,
+)
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -901,7 +903,7 @@ def _paragraph_property_matches(key, wanted, actual, properties, expected, layer
     return zero(wanted) and (actual is None or zero(actual))
 
 
-def _generated_indent_baselines(source_styles, output_styles, root, profile, *, word_roundtrip):
+def _generated_indent_baselines(source_styles, output_styles, root, headings, *, word_roundtrip):
     """Verify the narrowly declared base styles and every generated use."""
     if source_styles is None or output_styles is None:
         return False
@@ -910,7 +912,7 @@ def _generated_indent_baselines(source_styles, output_styles, root, profile, *, 
                 and style.get(qn("w:default"), "").lower() in {"1", "true", "on"}]
     source_ids = [style.get(qn("w:styleId")) for style in source_styles.findall(qn("w:style"))]
     expected = {}
-    for heading in profile.get("headings", []):
+    for heading in headings:
         properties = heading.get("properties", {})
         indents = (properties.get("paragraph.indent.first_line", {}),
                    properties.get("paragraph.indent.hanging", {}))
@@ -1072,6 +1074,7 @@ def inspect_master_output(data, project, template, source, report):
     layout_receipt = None
     try:
         profile = verify_profile(template, source)
+        effective_headings, structure_edited = resolve_effective_headings(profile, project)
         source = commentless_source(source)
         check("prepared_source",digest(package_manifest(source))==profile["prepared_source_manifest_sha256"],"comment-free source")
         with zipfile.ZipFile(io.BytesIO(source)) as original, zipfile.ZipFile(io.BytesIO(data)) as output:
@@ -1155,7 +1158,7 @@ def inspect_master_output(data, project, template, source, report):
                                     })
             mutable = {"word/document.xml","word/_rels/document.xml.rels","[Content_Types].xml","word/settings.xml", "word/styles.xml"}
             check("indent_baseline_styles", _generated_indent_baselines(
-                load_part(original, "word/styles.xml"), styles_root, root, profile,
+                load_part(original, "word/styles.xml"), styles_root, root, effective_headings,
                 word_roundtrip=roundtrip_authorized), "generated content styles")
             source_media = {hashlib.sha256(original.read(n)).hexdigest() for n in source_names if n.startswith("word/media/")}
             output_media = {hashlib.sha256(output.read(n)).hexdigest() for n in output_names if n.startswith("word/media/")}
@@ -1366,7 +1369,14 @@ def inspect_master_output(data, project, template, source, report):
                   expected="fixed objects and links retain their confirmed source relationships")
             def structural(node):
                 return [node.tag,sorted(node.attrib.items()),node.text or "",[structural(c) for c in node]]
-            check("fixed_body_and_sections",digest(structural(actual_static))==profile["protected_document_sha256"],"cover, fixed text, section breaks, heading order")
+            if structure_edited:
+                from app.services.source_template_profile import freeze_protected_structure
+                expected_static_sha256 = freeze_protected_structure(
+                    source_root, copy.deepcopy(profile),
+                    effective_headings=effective_headings, structure_edited=True)
+            else:
+                expected_static_sha256 = profile["protected_document_sha256"]
+            check("fixed_body_and_sections",digest(structural(actual_static))==expected_static_sha256,"cover, fixed text, section breaks, heading order")
             if profile.get("manuscript_headings_sha256"):
                 check("manuscript_structure", digest([(s.type, s.title) for s in project.sections
                     if s.type in {"heading1", "heading2", "heading3"}]) == profile["manuscript_headings_sha256"],
@@ -1405,7 +1415,7 @@ def inspect_master_output(data, project, template, source, report):
                     # run. Keep those characters when comparing the actual
                     # label to the authenticated layout receipt.
                     label="".join(text for _, text in runs[:page_index]).rstrip(" .\t\u2026·") if page_index is not None else ""
-                    matches=[heading for heading in profile["headings"] if heading.get("kind")!="toc" and heading_name(label)==heading_name(heading["title"])]
+                    matches=[heading for heading in effective_headings if heading.get("kind")!="toc" and heading_name(label)==heading_name(heading["title"])]
                     good &= len(matches)==1
                     row=receipt_by_key.get(matches[0]["key"]) if len(matches)==1 else None
                     anchors=paragraph.xpath("./w:hyperlink/@w:anchor",namespaces=NS)
@@ -1469,7 +1479,7 @@ def inspect_master_output(data, project, template, source, report):
 
             block_ids = [block.id for section in project.sections for block in section.paragraphs]
             check("block_ids_unique", len(block_ids) == len(set(block_ids)), "project content")
-            for heading in profile["headings"]:
+            for heading in effective_headings:
                 if heading["kind"] == "toc":
                     continue
                 section = sections_for_anchors.get(heading["key"])
@@ -1613,7 +1623,7 @@ def inspect_master_output(data, project, template, source, report):
             if digit_rule:
                 numbering = load_part(output, "word/numbering.xml")
                 styles = load_part(output, "word/styles.xml")
-                for heading in profile["headings"]:
+                for heading in effective_headings:
                     if heading.get("kind") not in HEADING_KINDS:
                         continue
                     marks = root.xpath(".//w:bookmarkStart[@w:name=$name]", namespaces=NS,
@@ -1703,7 +1713,7 @@ def inspect_master_output(data, project, template, source, report):
                                     if k.startswith(("font.", "paragraph."))}
                         expected.update({k: v for k, v in paragraph_rules.items() if k.startswith("paragraph.")})
                         style(p, expected, field["key"], color_scope=content)
-            expected_regions = [h["key"] for h in profile["headings"] if h["kind"]!="toc"]
+            expected_regions = [h["key"] for h in effective_headings if h["kind"]!="toc"]
             check("project_sections",[s.key for s in project.sections]==expected_regions,"project section order")
             sections = {s.key:s for s in project.sections}
             if uses_sequential_reference_numbering(project, blocking_only=True):
@@ -1725,7 +1735,7 @@ def inspect_master_output(data, project, template, source, report):
                 check("reference_sequential_numbers", complete and actual_numbers == expected_numbers,
                       "references", expected=expected_numbers, actual=actual_numbers)
             chapter=figure=table_number=0
-            measured_headings = [h for h in profile["headings"] if h["kind"] != "toc"]
+            measured_headings = [h for h in effective_headings if h["kind"] != "toc"]
             for heading_index, heading in enumerate(measured_headings):
                 if heading["kind"]=="heading1":
                     chapter+=1; figure=table_number=0
