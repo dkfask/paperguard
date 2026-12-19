@@ -850,6 +850,5 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     with zipfile.ZipFile(out_path,"w",zipfile.ZIP_DEFLATED) as output:
         for name, payload in parts.items():
             output.writestr(name,payload)
-    if profile.get("toc_active"):
-        from app.services.office_layout import refresh_master_layout
-        refresh_master_layout(Path(out_path), project, profile)
+    from app.services.office_layout import refresh_master_layout
+    refresh_master_layout(Path(out_path), project, profile)

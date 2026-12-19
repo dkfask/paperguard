@@ -1011,7 +1011,9 @@ def _apply_master_layout_review_policy(report, verified_receipt):
     exact bytes and project.  Older receipts remain readable but lack some of
     the current evidence.  Visual equivalence in other viewers is not inferred.
     """
-    from app.services.office_layout import NATIVE_TOC_VERSION, SERVER_TOC_VERSION
+    from app.services.office_layout import (
+        NATIVE_BODY_ONLY_VERSION, NATIVE_TOC_VERSION, SERVER_BODY_ONLY_VERSION, SERVER_TOC_VERSION,
+    )
     from app.services.output_acceptance import output_report_is_acceptable
 
     checks = report.get("checks")
@@ -1023,7 +1025,13 @@ def _apply_master_layout_review_policy(report, verified_receipt):
               and verified_receipt.get("pagination_source") == "word_native"
               and verified_receipt.get("toc_preparation_source") == "word_native")
              or (verified_receipt.get("version") == SERVER_TOC_VERSION
-                 and verified_receipt.get("pagination_source") == "libreoffice_server"))
+                 and verified_receipt.get("pagination_source") == "libreoffice_server")
+             or (verified_receipt.get("version") == NATIVE_BODY_ONLY_VERSION
+                 and verified_receipt.get("pagination_source") == "word_native"
+                 and not verified_receipt.get("toc_active"))
+             or (verified_receipt.get("version") == SERVER_BODY_ONLY_VERSION
+                 and verified_receipt.get("pagination_source") == "libreoffice_server"
+                 and not verified_receipt.get("toc_active")))
         and verified_receipt.get("state_stable") is True
         and len(layout_checks) == 1 and layout_checks[0].get("status") == "pass"
         and isinstance(checks, list) and bool(checks)
@@ -1039,7 +1047,7 @@ def _apply_master_layout_review_policy(report, verified_receipt):
     if complete:
         report["visual_evidence_limitations"] = [
             ("已核验服务器分页、目录、字体及对象位置；学生本机 Word/WPS 的分页可能不同。"
-             if verified_receipt.get("version") == SERVER_TOC_VERSION else
+             if verified_receipt.get("version") in {SERVER_TOC_VERSION, SERVER_BODY_ONLY_VERSION} else
              "已核验 Word 分页、目录、字体及对象位置；图片内容、视觉裁切和其他 Word/WPS 环境的显示效果未逐项验证。")
         ]
 
@@ -1097,7 +1105,10 @@ def inspect_master_output(data, project, template, source, report):
             source_names, output_names = set(original.namelist()),set(output.namelist())
             from app.services.page_number_policy import CONTENT_TYPE, PART, REL_ID, REL_TYPE, footer_bytes, sections
             page_policy = profile.get("body_page_number_policy")
-            from app.services.office_layout import NATIVE_TOC_VERSION, SERVER_TOC_VERSION, RECEIPT_PART, verify_layout_receipt, heading_name
+            from app.services.office_layout import (
+                NATIVE_BODY_ONLY_VERSION, NATIVE_TOC_VERSION, RECEIPT_PART, SERVER_BODY_ONLY_VERSION,
+                SERVER_TOC_VERSION, heading_name, verify_layout_receipt,
+            )
             toc_active = profile.get("toc_active", False)
             layout_receipt = None
             if toc_active:
@@ -1106,8 +1117,14 @@ def inspect_master_output(data, project, template, source, report):
                     check("layout_receipt", True, "directory pagination", expected="signed receipt bound to current output, project, template and worker")
                 except Exception as exc:
                     check("layout_receipt", False, "directory pagination", expected="valid signed measured receipt", actual=type(exc).__name__)
+            elif RECEIPT_PART in output_names:
+                try:
+                    layout_receipt = verify_layout_receipt(data, project, profile)
+                    check("layout_receipt", True, "directory pagination", expected="signed receipt bound to current output, project, template and worker (non-TOC)")
+                except Exception as exc:
+                    check("layout_receipt", False, "directory pagination", expected="valid signed measured receipt", actual=type(exc).__name__)
             else:
-                check("layout_receipt", RECEIPT_PART not in output_names, "directory pagination", expected="no receipt for templates without mapped TOC")
+                check("layout_receipt", True, "directory pagination", expected="no receipt for templates without mapped TOC, or a verified non-TOC receipt")
             if profile.get("cover_pagination") is not None:
                 from app.services.office_layout import cover_pagination_result
                 cover_result = cover_pagination_result(profile, layout_receipt)
@@ -1117,7 +1134,10 @@ def inspect_master_output(data, project, template, source, report):
             # its signed receipt does not authorize changes to source parts or
             # styles. Legacy Office round-trips may have rewritten those parts.
             roundtrip_authorized = (layout_receipt is not None
-                                    and layout_receipt.get("version") not in {NATIVE_TOC_VERSION, SERVER_TOC_VERSION})
+                                    and layout_receipt.get("version") not in {
+                                        NATIVE_TOC_VERSION, SERVER_TOC_VERSION,
+                                        NATIVE_BODY_ONLY_VERSION, SERVER_BODY_ONLY_VERSION,
+                                    })
             mutable = {"word/document.xml","word/_rels/document.xml.rels","[Content_Types].xml","word/settings.xml", "word/styles.xml"}
             check("indent_baseline_styles", _generated_indent_baselines(
                 load_part(original, "word/styles.xml"), styles_root, root, profile,
@@ -1169,7 +1189,7 @@ def inspect_master_output(data, project, template, source, report):
                 for n in added_parts
             )
             check("new_parts", added_parts_ok and added_media_ok
-                  and (RECEIPT_PART in output_names if toc_active else RECEIPT_PART not in output_names)
+                  and (RECEIPT_PART in output_names if toc_active else True)
                   and (PART in added_parts if page_policy else PART not in added_parts), "package parts")
             if page_policy:
                 footer = load_part(output, PART)

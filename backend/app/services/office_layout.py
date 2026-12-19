@@ -41,6 +41,11 @@ LEGACY_NATIVE_TOC_VERSION = "office-layout/11"
 VERSION = "office-layout/12"
 NATIVE_TOC_VERSION = "office-layout/13"
 SERVER_TOC_VERSION = "office-layout/server-1"
+# Body-only receipts cover a master with no mapped TOC (toc_active=False).
+# They never carry TOC rows/keys/headings and verification rejects them
+# outright for any template whose profile reports toc_active=True.
+NATIVE_BODY_ONLY_VERSION = "office-layout/body-14"
+SERVER_BODY_ONLY_VERSION = "office-layout/server-body-1"
 # The previous deployed worker remains valid only for already signed receipts.
 PREVIOUS_WORKER_SHA256 = "d337521d357df3a043a9702d75e4ecb7067600cbc0dbe803a9e6be7d186935fb"
 
@@ -740,7 +745,10 @@ def _layout_input_parts(parts,profile):
     if body_rows and gallery_rows:
         raise ProfileError("母版目录区域分散，无法安全重建")
     rows=body_rows or gallery_rows
-    if not rows:raise ProfileError("目录排版输入缺少已确认目录行")
+    if not rows:
+        if profile.get("toc_active"):
+            raise ProfileError("目录排版输入缺少已确认目录行")
+        return parts
     controls=[]
     for kind in ("begin","instruction","separate"):
         run=etree.Element(qn("w:r"))
@@ -1077,11 +1085,24 @@ def _native_word_font_inventory(data: bytes, directory: Path, deadline: float) -
             "observations": observations}
 
 
+def _measure_native_body_only(path: Path, deadline: float, extra_bookmarks: list[str]) -> dict:
+    """Measure a non-TOC candidate in one pass; there is no TOC cache to converge."""
+    measurement = _measure_native_layout(path, deadline, extra_bookmarks)
+    if (measurement.get("source_sha256") != hashlib.sha256(path.read_bytes()).hexdigest()
+            or not measurement.get("pagination_stable")):
+        raise ProfileError("Word 内容分页证据无效")
+    if measurement.get("toc"):
+        raise ProfileError("非目录母版的分页证据不应包含目录项")
+    _validated_layout_bookmarks(measurement.get("extra_bookmarks"), extra_bookmarks, measurement.get("page_count"))
+    return measurement
+
+
 def _refresh_master_layout_native(output_path: Path, project, profile):
     """Prepare TOC with Word and keep its temporary font evidence non-authorizing."""
     from app.services.source_template_safety import audit_generated_package
     from app.services.word_native_layout import WordNativeLayoutError, _WORD_TOC_SCRIPT, refresh_word_toc
 
+    toc_active = profile.get("toc_active", False)
     with zipfile.ZipFile(output_path) as archive:
         parts = {name: archive.read(name) for name in archive.namelist()}
     def write(path, contents=None):
@@ -1091,30 +1112,37 @@ def _refresh_master_layout_native(output_path: Path, project, profile):
     with tempfile.TemporaryDirectory(prefix="paperguard-native-layout-") as temp:
         directory = Path(temp)
         deadline = time.monotonic() + remaining_export_seconds(_NATIVE_LAYOUT_STAGE_SECONDS)
-        source = directory / "toc-source.docx"
-        write(source)
-        remaining = int(remaining_export_seconds(min(90, max(0, deadline - time.monotonic()))))
-        if remaining < 1:
-            raise ProfileError("Word 目录更新超过总时限")
-        try:
-            updated = refresh_word_toc(source, timeout=remaining)
-        except (WordNativeLayoutError, OSError) as exc:
-            raise ProfileError("Word 目录更新失败：" + str(exc)) from exc
-        check_export_budget()
-        rows = _word_generated_toc_rows(parts, updated, profile, directory / "toc-only.docx")
-        _replace_toc_rows(parts, rows, profile)
-        content_types = etree.fromstring(parts["[Content_Types].xml"], safe_xml_parser())
-        if not any(node.get("Extension") == "json" for node in content_types):
-            etree.SubElement(content_types, "{http://schemas.openxmlformats.org/package/2006/content-types}Default",
-                             Extension="json", ContentType="application/json")
-        parts["[Content_Types].xml"] = etree.tostring(content_types, xml_declaration=True,
-                                                        encoding="UTF-8", standalone=True)
         extra_bookmarks = required_layout_bookmarks(project, profile)
-        final_state, word = _native_word_toc(parts, profile, rows, directory, write, deadline, extra_bookmarks)
-        candidate = directory / "word-layout-candidate.docx"
-        candidate_data = candidate.read_bytes()
-        if hashlib.sha256(candidate_data).hexdigest() != word.get("source_sha256"):
-            raise ProfileError("Word 目录分页证据与候选文件不匹配")
+        if not toc_active:
+            final_state = []
+            candidate = directory / "word-layout-candidate.docx"
+            write(candidate)
+            word = _measure_native_body_only(candidate, deadline, extra_bookmarks)
+            candidate_data = candidate.read_bytes()
+        else:
+            source = directory / "toc-source.docx"
+            write(source)
+            remaining = int(remaining_export_seconds(min(90, max(0, deadline - time.monotonic()))))
+            if remaining < 1:
+                raise ProfileError("Word 目录更新超过总时限")
+            try:
+                updated = refresh_word_toc(source, timeout=remaining)
+            except (WordNativeLayoutError, OSError) as exc:
+                raise ProfileError("Word 目录更新失败：" + str(exc)) from exc
+            check_export_budget()
+            rows = _word_generated_toc_rows(parts, updated, profile, directory / "toc-only.docx")
+            _replace_toc_rows(parts, rows, profile)
+            content_types = etree.fromstring(parts["[Content_Types].xml"], safe_xml_parser())
+            if not any(node.get("Extension") == "json" for node in content_types):
+                etree.SubElement(content_types, "{http://schemas.openxmlformats.org/package/2006/content-types}Default",
+                                 Extension="json", ContentType="application/json")
+            parts["[Content_Types].xml"] = etree.tostring(content_types, xml_declaration=True,
+                                                            encoding="UTF-8", standalone=True)
+            final_state, word = _native_word_toc(parts, profile, rows, directory, write, deadline, extra_bookmarks)
+            candidate = directory / "word-layout-candidate.docx"
+            candidate_data = candidate.read_bytes()
+            if hashlib.sha256(candidate_data).hexdigest() != word.get("source_sha256"):
+                raise ProfileError("Word 目录分页证据与候选文件不匹配")
         fonts = _native_word_font_inventory(candidate_data, directory, deadline)
         observations = fonts.get("observations")
         if (fonts.get("source_sha256") != word.get("source_sha256")
@@ -1134,36 +1162,46 @@ def _refresh_master_layout_native(output_path: Path, project, profile):
         table_evidence = _measure_table_evidence(candidate, deadline, table_targets, word)
         cover_evidence = _measure_cover_evidence(candidate, deadline, profile, word)
         manifest_sha256 = digest({name: hashlib.sha256(data).hexdigest() for name, data in sorted(parts.items())})
+        version = NATIVE_TOC_VERSION if toc_active else NATIVE_BODY_ONLY_VERSION
         receipt = {
-            "version": NATIVE_TOC_VERSION, "page_reference_mode": "bookmark_pageref",
-            "pagination_source": "word_native", "toc_preparation_source": "word_native",
-            "toc_script_sha256": hashlib.sha256(_WORD_TOC_SCRIPT.encode()).hexdigest(),
+            "version": version, "page_reference_mode": "bookmark_pageref",
+            "pagination_source": "word_native",
             "source_profile_sha256": profile["profile_sha256"],
             "project_content_hash": project_content_hash(project), "toc": final_state,
+            "toc_active": toc_active,
             "page_count": word["page_count"], "state_stable": True,
             "word_font_inventory": {**fonts, "manifest_sha256": manifest_sha256},
             "word_native": {"version": word["word_version"], "macos_version": word["macos_version"],
                             "machine": word["machine"], "probe_sha256": word["probe_sha256"],
                             "measured_sha256": word["source_sha256"], "manifest_sha256": manifest_sha256,
-                            "toc": word["toc"], "extra_bookmarks": word["extra_bookmarks"],
+                            "toc": word.get("toc") or [], "extra_bookmarks": word["extra_bookmarks"],
                             "table_rows": ({**table_evidence, "manifest_sha256": manifest_sha256}
                                            if table_evidence is not None else None)},
             "document_manifest_sha256": manifest_sha256,
         }
+        if toc_active:
+            receipt["toc_preparation_source"] = "word_native"
+            receipt["toc_script_sha256"] = hashlib.sha256(_WORD_TOC_SCRIPT.encode()).hexdigest()
         if cover_evidence is not None:
             receipt["word_cover"] = {**cover_evidence, "manifest_sha256": manifest_sha256}
-        receipt["signature"] = _mac(receipt, NATIVE_TOC_VERSION)
+        receipt["signature"] = _mac(receipt, version)
         parts[RECEIPT_PART] = json.dumps(receipt, ensure_ascii=False, sort_keys=True,
                                          separators=(",", ":")).encode()
         final_candidate = directory / "word-final-candidate.docx"
         write(final_candidate)
-        final_word = _measure_native_layout(final_candidate, deadline, extra_bookmarks)
         final_bytes = final_candidate.read_bytes()
-        if (not final_word.get("toc_matches") or not final_word.get("pagination_stable")
-                or final_word.get("source_sha256") != hashlib.sha256(final_bytes).hexdigest()
-                or any(final_word.get(key) != word.get(key) for key in
-                       ("word_version", "macos_version", "machine", "probe_sha256", "page_count", "toc", "extra_bookmarks"))):
-            raise ProfileError("最终 Word 文件与分页证据不一致")
+        if toc_active:
+            final_word = _measure_native_layout(final_candidate, deadline, extra_bookmarks)
+            if (not final_word.get("toc_matches") or not final_word.get("pagination_stable")
+                    or final_word.get("source_sha256") != hashlib.sha256(final_bytes).hexdigest()
+                    or any(final_word.get(key) != word.get(key) for key in
+                           ("word_version", "macos_version", "machine", "probe_sha256", "page_count", "toc", "extra_bookmarks"))):
+                raise ProfileError("最终 Word 文件与分页证据不一致")
+        else:
+            final_word = _measure_native_body_only(final_candidate, deadline, extra_bookmarks)
+            if any(final_word.get(key) != word.get(key) for key in
+                   ("word_version", "macos_version", "machine", "probe_sha256", "page_count", "extra_bookmarks")):
+                raise ProfileError("最终 Word 文件与分页证据不一致")
         _remeasure_final_tables(final_candidate, deadline, table_targets, final_word, table_evidence)
         _remeasure_final_cover(final_candidate, deadline, profile, final_word, cover_evidence)
         audit_generated_package(final_bytes)
@@ -1174,12 +1212,10 @@ def _refresh_master_layout_native(output_path: Path, project, profile):
 def refresh_master_layout(output_path: Path,project,profile):
     with ensure_export_budget():
         if os.environ.get("PAPERGUARD_SERVER_LAYOUT", "").strip().lower() in {"1", "true", "yes", "on"}:
-            if profile.get("toc_active"):
-                from app.services.server_layout import refresh_server_layout
-                refresh_server_layout(output_path, project, profile)
+            from app.services.server_layout import refresh_server_layout
+            refresh_server_layout(output_path, project, profile)
         elif os.environ.get("PAPERGUARD_NATIVE_WORD_TOC", "").strip().lower() in {"1", "true", "yes", "on"}:
-            if profile.get("toc_active"):
-                _refresh_master_layout_native(output_path, project, profile)
+            _refresh_master_layout_native(output_path, project, profile)
         else:
             _refresh_master_layout(output_path, project, profile)
 
@@ -1294,16 +1330,18 @@ def verify_layout_receipt(data,project,profile):
         raw=archive.read(RECEIPT_PART)
         if len(raw)>2_000_000:raise ProfileError("排版证据超出预算")
         receipt=json.loads(raw)
-        if receipt.get("version") == SERVER_TOC_VERSION:
+        if receipt.get("version") in {SERVER_TOC_VERSION, SERVER_BODY_ONLY_VERSION}:
             from app.services.server_layout import verify_server_receipt
             return verify_server_receipt(data, project, profile, receipt)
         signature=receipt.pop("signature","")
         version=receipt.get("version")
-        mac_version=version if version in {LEGACY_VERSION, LEGACY_NATIVE_TOC_VERSION, VERSION, NATIVE_TOC_VERSION} else VERSION
+        if version == NATIVE_BODY_ONLY_VERSION and (profile.get("toc_active") or receipt.get("toc_active") is not False):
+            raise ProfileError("非目录排版证据与模板或回执的目录状态不一致")
+        mac_version=version if version in {LEGACY_VERSION, LEGACY_NATIVE_TOC_VERSION, VERSION, NATIVE_TOC_VERSION, NATIVE_BODY_ONLY_VERSION} else VERSION
         if not hmac.compare_digest(str(signature),_mac(receipt,mac_version)):raise ProfileError("目录排版证据签名无效")
         part_data={n:archive.read(n) for n in sorted(archive.namelist()) if n!=RECEIPT_PART}
         expected=digest({n:hashlib.sha256(data).hexdigest() for n,data in part_data.items()})
-        if version not in {LEGACY_VERSION,LEGACY_NATIVE_TOC_VERSION,VERSION,NATIVE_TOC_VERSION} or receipt.get("page_reference_mode")!="bookmark_pageref" or not receipt.get("state_stable") or receipt.get("document_manifest_sha256")!=expected or receipt.get("source_profile_sha256")!=profile["profile_sha256"] or receipt.get("project_content_hash")!=project_content_hash(project):
+        if version not in {LEGACY_VERSION,LEGACY_NATIVE_TOC_VERSION,VERSION,NATIVE_TOC_VERSION,NATIVE_BODY_ONLY_VERSION} or receipt.get("page_reference_mode")!="bookmark_pageref" or not receipt.get("state_stable") or receipt.get("document_manifest_sha256")!=expected or receipt.get("source_profile_sha256")!=profile["profile_sha256"] or receipt.get("project_content_hash")!=project_content_hash(project):
             raise ProfileError("排版证据与当前文件、内容或排版组件不匹配")
         if (receipt.get("pagination_source") != "word_native"
                 or type(receipt.get("page_count")) is not int or receipt["page_count"] < 1):
@@ -1335,6 +1373,8 @@ def verify_layout_receipt(data,project,profile):
             actual_fonts = {_font_name(font) for font in fonts}
             if any(_font_name(font) not in actual_fonts for font in _required_fonts(project, profile, part_data)):
                 raise ProfileError("排版证据缺少所需字体")
+        if version == NATIVE_BODY_ONLY_VERSION and profile.get("toc_entries"):
+            raise ProfileError("非目录母版不应配置目录章节")
         toc=receipt.get("toc")
         if not isinstance(toc,list):raise ProfileError("目录排版证据格式无效")
         keys=[row.get("key") for row in toc if isinstance(row,dict)]
@@ -1361,13 +1401,15 @@ def verify_layout_receipt(data,project,profile):
                 or native.get("manifest_sha256") != expected
                 or not re.fullmatch(r"[0-9a-f]{64}", str(native.get("measured_sha256", "")))):
             raise ProfileError("Word 原生分页证据缺失、过期或环境不匹配")
-        if version in {LEGACY_NATIVE_TOC_VERSION, NATIVE_TOC_VERSION}:
-            from app.services.word_native_layout import _WORD_TOC_SCRIPT
+        if version in {LEGACY_NATIVE_TOC_VERSION, NATIVE_TOC_VERSION, NATIVE_BODY_ONLY_VERSION}:
             from app.services.word_optional_pdf import _SCRIPT as word_pdf_script
             inventory = receipt.get("word_font_inventory")
-            if (receipt.get("toc_preparation_source") != "word_native"
-                    or receipt.get("toc_script_sha256") != hashlib.sha256(_WORD_TOC_SCRIPT.encode()).hexdigest()
-                    or not isinstance(inventory, dict) or inventory.get("manifest_sha256") != expected
+            if version != NATIVE_BODY_ONLY_VERSION:
+                from app.services.word_native_layout import _WORD_TOC_SCRIPT
+                if (receipt.get("toc_preparation_source") != "word_native"
+                        or receipt.get("toc_script_sha256") != hashlib.sha256(_WORD_TOC_SCRIPT.encode()).hexdigest()):
+                    raise ProfileError("Word 目录或字体证据缺失、过期或与文件不匹配")
+            if (not isinstance(inventory, dict) or inventory.get("manifest_sha256") != expected
                     or inventory.get("source_sha256") != native.get("measured_sha256")
                     or inventory.get("script_sha256") != hashlib.sha256(word_pdf_script.encode()).hexdigest()):
                 raise ProfileError("Word 目录或字体证据缺失、过期或与文件不匹配")
@@ -1387,18 +1429,21 @@ def verify_layout_receipt(data,project,profile):
                 if any(_font_name(font) not in actual for font in needed):
                     raise ProfileError("Word 排版证据缺少所需字体")
         native_rows = native.get("toc")
-        refs = _directory_references(data)
-        if not isinstance(native_rows, list) or len(native_rows) != len(toc) or len(refs) != len(toc):
-            raise ProfileError("Word 原生目录分页证据不完整")
-        for row, (bookmark, cached), observed in zip(toc, refs, native_rows):
-            if (not isinstance(observed, dict) or observed.get("bookmark") != bookmark
-                    or bookmark != row.get("bookmark") or cached != row.get("page")
-                    or observed.get("cached_page") != cached or observed.get("matches") is not True
-                    or type(observed.get("physical_page")) is not int
-                    or not 1 <= observed["physical_page"] <= receipt["page_count"]
-                    or type(observed.get("logical_page")) is not int
-                    or _page_value(cached) != observed["logical_page"]):
-                raise ProfileError("Word 原生分页与当前目录不一致")
+        if version != NATIVE_BODY_ONLY_VERSION:
+            refs = _directory_references(data)
+            if not isinstance(native_rows, list) or len(native_rows) != len(toc) or len(refs) != len(toc):
+                raise ProfileError("Word 原生目录分页证据不完整")
+            for row, (bookmark, cached), observed in zip(toc, refs, native_rows):
+                if (not isinstance(observed, dict) or observed.get("bookmark") != bookmark
+                        or bookmark != row.get("bookmark") or cached != row.get("page")
+                        or observed.get("cached_page") != cached or observed.get("matches") is not True
+                        or type(observed.get("physical_page")) is not int
+                        or not 1 <= observed["physical_page"] <= receipt["page_count"]
+                        or type(observed.get("logical_page")) is not int
+                        or _page_value(cached) != observed["logical_page"]):
+                    raise ProfileError("Word 原生分页与当前目录不一致")
+        elif native_rows:
+            raise ProfileError("非目录排版证据不应包含目录项")
         extra_bookmarks = required_layout_bookmarks(project, profile)
         try:
             _validate_extra_bookmarks(data, extra_bookmarks)
@@ -1406,7 +1451,7 @@ def verify_layout_receipt(data,project,profile):
             raise ProfileError("Word 内容布局书签与当前文件不一致") from exc
         _validated_layout_bookmarks(native.get("extra_bookmarks"), extra_bookmarks,
                                     receipt["page_count"], native_rows)
-        if version in {VERSION, NATIVE_TOC_VERSION}:
+        if version in {VERSION, NATIVE_TOC_VERSION, NATIVE_BODY_ONLY_VERSION}:
             from app.services.word_native_layout import _validate_table_targets
             targets = required_table_row_targets(project, profile)
             try:
