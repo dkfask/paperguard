@@ -395,10 +395,10 @@ def test_cell_border_overrides_remain_unsupported(kind):
 
 @pytest.mark.parametrize('edge', ['start', 'end'])
 @pytest.mark.parametrize('layer', ['table', 'style'])
-def test_logical_side_borders_block_unverified_master_profile(master, tmp_path, edge, layer):
+def test_logical_side_borders_normalize_in_master_profile(master, tmp_path, edge, layer):
     from docx.oxml import OxmlElement
     from tests.test_master_cover_label_visibility import _recompile
-    from app.services.source_template_profile import ProfileError, sign_profile
+    from app.services.source_template_profile import sign_profile
 
     source, previous, _, _ = master
     doc = Document(source)
@@ -419,8 +419,13 @@ def test_logical_side_borders_block_unverified_master_profile(master, tmp_path, 
     pr.append(borders)
     doc.save(source)
 
-    with pytest.raises(ProfileError, match='逻辑方向'):
-        _recompile(master)
+    # A logical start/end edge normalizes onto the physical left/right key the
+    # renderer and checker already understand, instead of blocking admission.
+    _, recompiled, _, _ = _recompile(master)
+    physical = {'start': 'left', 'end': 'right'}[edge]
+    resolved = recompiled.source_execution['table_borders']
+    assert resolved[physical]['style'] == 'single'
+    assert 'start' not in resolved and 'end' not in resolved
 
     # A profile approved with an older parser must also be rechecked against
     # its digest-bound source before rendering or artifact verification.
@@ -428,13 +433,18 @@ def test_logical_side_borders_block_unverified_master_profile(master, tmp_path, 
     from app.services.source_template_profile import verify_profile
     legacy = previous.model_copy(deep=True)
     profile = dict(legacy.source_execution)
+    # The added paragraph/table changes the document's content-rule and
+    # digit-font provenance hashes; clear those unrelated confirmations so
+    # only the border re-check (the behavior under test) governs the result.
+    profile['content_requirements'] = []
+    profile['digit_font_review'] = {}
+    profile['content_rule_review'] = {}
     profile['source_sha256'] = hashlib.sha256(source.read_bytes()).hexdigest()
     legacy.source_execution = sign_profile(profile)
-    with pytest.raises(ProfileError, match='逻辑方向'):
-        verify_profile(legacy, source.read_bytes())
+    verify_profile(legacy, source.read_bytes())
 
 
-def test_import_reports_logical_table_border_as_unsupported(tmp_path):
+def test_import_normalizes_logical_table_border(tmp_path):
     from docx.oxml import OxmlElement
     document = Document()
     document.add_heading('第1章 正文', 1)
@@ -449,8 +459,8 @@ def test_import_reports_logical_table_border_as_unsupported(tmp_path):
     document.save(source)
     blocks = import_docx_project(source.read_bytes())['sections'][0]['paragraphs']
     imported = next(block for block in blocks if block.get('type') == 'table')
-    assert '逻辑方向' in imported['_border_error']
-    assert imported['table']['source_xml']
+    assert not imported.get('_border_error')
+    assert imported['table']['borders']['left']['style'] == 'single'
 
 
 @pytest.mark.parametrize(('size', 'expected_fail'), [(900, False), (2200, True)])

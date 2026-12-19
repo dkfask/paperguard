@@ -741,11 +741,12 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                 table = scratch.add_table(rows=data.rows, cols=data.cols)
                 table.autofit = False
                 child(table._tbl.tblPr, "w:jc", val="center")
-                from app.services.table_borders import EDGES, default_table_borders
+                from app.services.table_borders import EDGES, apply_three_line_table_borders, borderless_table_borders, default_table_borders
                 edges = profile.get("table_borders") or (data.borders.model_dump() if data.borders else None) or default_table_borders()
+                three_line = isinstance(edges, dict) and edges.get("policy") == "three_line"
                 borders = child(table._tbl.tblPr, "w:tblBorders")
                 for edge in EDGES:
-                    rule = edges[edge]
+                    rule = borderless_table_borders()[edge] if three_line else edges[edge]
                     child(borders, "w:" + edge, val=rule["style"], color=rule["color"], sz=rule["size"], space=rule["space"])
                 total = round(width*567)
                 child(table._tbl.tblPr, "w:tblW", w=total, type="dxa")
@@ -761,6 +762,8 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                         child(cell._tc.get_or_add_tcPr(), "w:tcW", w=round(total/data.cols), type="dxa")
                         for p in cell._tc.findall(qn("w:p")):
                             apply_properties(p,{**profile["object_properties"]["table_text"],"paragraph.indent.first_line":{"value":0,"unit":"character"}})
+                if three_line:
+                    apply_three_line_table_borders(table, edges)
                 nodes.append(copy.deepcopy(table._tbl))
             elif block.type == BlockType.EQUATION and block.equation:
                 from app.services.docx_anchors import _safe_omml
