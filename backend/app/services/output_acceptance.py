@@ -33,11 +33,11 @@ def _valid_digest(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _check_identity(item: dict[str, Any]) -> str:
+def _check_identity(item: dict[str, Any], *, version: str = CONTRACT_VERSION) -> str:
     rule = str(item.get("rule") or "unknown")
     obj = str(item.get("object") or "document")
     unit = str(item.get("unit") or "")
-    return f"{CONTRACT_VERSION}:{rule}:{obj}:{unit}"
+    return f"{version}:{rule}:{obj}:{unit}"
 
 
 def _is_scored_format_unit(item: dict[str, Any]) -> bool:
@@ -185,6 +185,108 @@ def apply_1101_acceptance_contract(report: dict[str, Any]) -> dict[str, Any]:
         "status": "pass" if accepted else "fail",
     })
     return report
+
+
+TEMPLATE_ACCEPTANCE_VERSION = "template-output-acceptance/1"
+
+
+def _template_metadata(profile: dict[str, Any] | None) -> dict[str, Any]:
+    profile = profile or {}
+    return {
+        "template_kind": profile.get("template_kind"),
+        "toc_mode": profile.get("toc_mode"),
+        "chapter_policy_mode": profile.get("chapter_policy_mode"),
+    }
+
+
+def _template_unverifiable(report: dict[str, Any], message: str, profile: dict[str, Any] | None) -> dict[str, Any]:
+    report.update({
+        "acceptance_contract": TEMPLATE_ACCEPTANCE_VERSION,
+        **_template_metadata(profile),
+        "passed_count": 0,
+        "failed_count": 0,
+        "unverifiable_count": 0,
+        "hard_blockers": [message],
+        "acceptance_status": "unverifiable",
+        "status": "unverifiable",
+    })
+    return report
+
+
+def apply_template_acceptance_contract(report: dict[str, Any], *, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Generic, template-agnostic acceptance contract: every check is a hard
+    blocker, with no 1101-style scored-format tolerance. Any failing or
+    unverifiable check blocks acceptance outright."""
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return _template_unverifiable(report, "检查项缺失或不可读取", profile)
+    if not all(isinstance(item, dict) for item in checks):
+        return _template_unverifiable(report, "检查报告含无效检查项", profile)
+
+    identities = []
+    for item in checks:
+        check_id = _check_identity(item, version=TEMPLATE_ACCEPTANCE_VERSION)
+        item["check_id"] = check_id
+        identities.append(check_id)
+    structural_blockers = []
+    if len(set(identities)) != len(identities):
+        structural_blockers.append("检查单元身份重复")
+
+    passed = failed = unverifiable = 0
+    check_blockers = []
+    for item in checks:
+        status = item.get("status")
+        rule = str(item.get("rule") or "unknown")
+        obj = str(item.get("object") or "document")
+        if status == "pass":
+            passed += 1
+        elif status == "fail":
+            failed += 1
+            check_blockers.append(f"{rule}:{obj}:fail")
+        elif status == "unverifiable":
+            unverifiable += 1
+            check_blockers.append(f"{rule}:{obj}:unverifiable")
+        else:
+            failed += 1
+            check_blockers.append(f"{rule}:{obj}:invalid_status")
+
+    denominator = len(checks)
+    if report.get("check_count") != denominator or report.get("passed_count") != passed:
+        structural_blockers.append("检查汇总与明细不一致")
+    if report.get("unsupported"):
+        structural_blockers.extend(f"unsupported:{item}" for item in report["unsupported"])
+    if report.get("layout_evidence_limitations"):
+        structural_blockers.extend(f"布局证据不完整:{item}" for item in report["layout_evidence_limitations"])
+
+    if failed or structural_blockers:
+        status = "fail"
+    elif unverifiable:
+        status = "unverifiable"
+    else:
+        status = "pass"
+    hard_blockers = list(dict.fromkeys(structural_blockers + check_blockers))
+
+    report.update({
+        "acceptance_contract": TEMPLATE_ACCEPTANCE_VERSION,
+        **_template_metadata(profile),
+        "passed_count": passed,
+        "failed_count": failed,
+        "unverifiable_count": unverifiable,
+        "hard_blockers": hard_blockers,
+        "acceptance_status": status,
+        "status": status,
+    })
+    return report
+
+
+def apply_acceptance_contract(report: dict[str, Any], *, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Select the 1101 contract for 1101-kind templates, and for any caller
+    that passes no profile (today's existing call sites, unchanged). Any
+    other declared template_kind routes to the generic template contract."""
+    template_kind = (profile or {}).get("template_kind")
+    if template_kind is not None and template_kind != "1101":
+        return apply_template_acceptance_contract(report, profile=profile)
+    return apply_1101_acceptance_contract(report)
 
 
 def output_report_is_acceptable(report: dict[str, Any] | None) -> bool:
