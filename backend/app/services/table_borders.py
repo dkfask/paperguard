@@ -21,14 +21,24 @@ def borderless_table_borders() -> dict:
     return {edge: {'style': 'nil', 'color': 'auto', 'size': 4, 'space': 0} for edge in EDGES}
 
 
+_LOGICAL_EDGE_ALIASES = {'start': 'left', 'end': 'right'}
+
+
 def _read_border_set(node):
+    """Read table borders, normalizing logical start/end to physical left/right.
+
+    Word's ``w:start``/``w:end`` are the logical (bidi-aware) equivalents of
+    ``w:left``/``w:right``. A template may declare either pair; declaring
+    both for the same physical edge is ambiguous and rejected.
+    """
     result = {}
     if node is None:
         return result
-    if any(node.find(qn("w:" + edge)) is not None for edge in ("start", "end")):
-        raise ValueError("表格使用逻辑方向边框（start/end），当前无法可靠保留，请联系系统团队适配")
     for edge in EDGES:
         values = node.findall(qn('w:' + edge))
+        for alias, target in _LOGICAL_EDGE_ALIASES.items():
+            if target == edge:
+                values = values + node.findall(qn('w:' + alias))
         if len(values) > 1:
             raise ValueError('表格边框包含重复定义')
         if not values:
