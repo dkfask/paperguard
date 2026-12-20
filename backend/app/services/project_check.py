@@ -34,6 +34,7 @@ _STYLE_ID = {
     "references": "Bibliography",
     "acknowledgement": "AcknowledgementBody",
     "appendix": "AppendixBody",
+    "declaration": "DeclarationBody",
 }
 
 

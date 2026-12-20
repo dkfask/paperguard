@@ -316,7 +316,8 @@ def build_deterministic_fallback_ir(bundle: TemplateFactBundle) -> TemplateSeman
             node_id=node.node_id, kind="example_body",
             reason=f"文字颜色为 {node.run_colors} ，非黑色/auto，判断为填写说明",
         )
-        for node in bundle.nodes if node.kind == "paragraph" and node.has_color_run
+        for node in bundle.nodes
+        if node.kind == "paragraph" and node.has_color_run and not node.is_heading_candidate
     ] + [
         InstructionRemovalIR(
             node_id=node.node_id,

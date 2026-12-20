@@ -397,43 +397,177 @@ def _clone_archetype_title_paragraph(sample_node, title, title_properties, numbe
     return paragraph
 
 
-def _place_dynamic_body_headings(body, profile, headings):
+def _merge_section_props_into_trailing(trailing_sect_pr, *, pg_num_attrib, header_rid, footer_rid):
+    """Preserve the first body section's pgNumType and effective default header/footer refs."""
+    if pg_num_attrib is not None and trailing_sect_pr.find(qn("w:pgNumType")) is None:
+        pgnum = OxmlElement("w:pgNumType")
+        for key, value in pg_num_attrib.items():
+            pgnum.set(key, value)
+        insert_at = len(trailing_sect_pr)
+        for idx, child in enumerate(trailing_sect_pr):
+            if child.tag in {qn("w:cols"), qn("w:formProt"), qn("w:vAlign"), qn("w:noEndnote"),
+                             qn("w:titlePg"), qn("w:textDirection"), qn("w:bidi"),
+                             qn("w:rtlGutter"), qn("w:docGrid"), qn("w:printerSettings"), qn("w:sectPrChange")}:
+                insert_at = idx
+                break
+        trailing_sect_pr.insert(insert_at, pgnum)
+    if header_rid and not any(ref.get(qn("w:type")) == "default" for ref in trailing_sect_pr.findall(qn("w:headerReference"))):
+        href = OxmlElement("w:headerReference")
+        href.set(qn("w:type"), "default")
+        href.set(qn("r:id"), header_rid)
+        trailing_sect_pr.insert(0, href)
+    if footer_rid and not any(ref.get(qn("w:type")) == "default" for ref in trailing_sect_pr.findall(qn("w:footerReference"))):
+        fref = OxmlElement("w:footerReference")
+        fref.set(qn("w:type"), "default")
+        fref.set(qn("r:id"), footer_rid)
+        position = sum(1 for node in trailing_sect_pr if node.tag in {qn("w:headerReference"), qn("w:footerReference")})
+        trailing_sect_pr.insert(position, fref)
+
+
+def _set_page_break_before(paragraph):
+    ppr = paragraph.find(qn("w:pPr"))
+    if ppr is None:
+        ppr = OxmlElement("w:pPr")
+        paragraph.insert(0, ppr)
+    if ppr.find(qn("w:pageBreakBefore")) is None:
+        ppr.append(OxmlElement("w:pageBreakBefore"))
+
+
+def _place_dynamic_body_headings(body, profile, headings, *, pre_toc_body=None, source_archive=None):
     """Splice cloned archetype titles into place for an edited chapter structure.
 
     Removes the master's own sample body span (titles and example content)
     and inserts one cloned title paragraph per effective body heading, then
-    assigns every heading's "index" in `headings` so the unmodified
-    per-heading loop below can run exactly as it does for a frozen profile.
+    assigns every heading's "index" in `headings` (relative to the live `body`
+    after any earlier TOC replacement) so the unmodified per-heading loop below
+    can run exactly as it does for a frozen profile.
+
+    Homogeneous internal nextPage body section breaks are collapsed safely into
+    the trailing body w:sectPr (preserving the first body section's pgNumType
+    and effective default header/footer refs, while adding pageBreakBefore on
+    subsequent dynamic H1 headings). Heterogeneous internal section breaks
+    always fail closed.
     """
-    original = list(body)
+    from app.services.source_template_profile import analyze_body_span_sections
+
+    pre_body = list(body) if pre_toc_body is None else pre_toc_body
     fixed_headings = profile["headings"]
     body_entries = [h for h in fixed_headings if h["kind"] in _BODY_HEADING_KINDS]
     if not body_entries:
-        return
+        return 0
     low = min(h["index"] for h in body_entries)
     high = max(h["index"] for h in body_entries)
-    span = original[low:high + 1]
-    for node in span:
-        if node.tag == qn("w:sectPr") or node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
+    live_children = list(body)
+    span_start_node = pre_body[low]
+    span_end_node = pre_body[high]
+    if span_start_node.getparent() is not body or span_end_node.getparent() is not body:
+        raise ProfileError("动态章节边界已脱离正文主流程")
+    live_low = live_children.index(span_start_node)
+    live_high = live_children.index(span_end_node)
+    if live_low > live_high:
+        raise ProfileError("动态章节边界顺序异常")
+    span = live_children[live_low:live_high + 1]
+    policy = profile.get("chapter_policy") or {}
+    has_internal_sect = any(
+        node.tag == qn("w:sectPr") or node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None
+        for node in span
+    )
+    collapsed_section_count = 0
+    collapse_meta: dict | None = None
+    if has_internal_sect:
+        if policy.get("body_section_break_mode") != "collapsed_homogeneous":
             raise ProfileError("动态章节范围内存在分节符，暂不支持编辑章节结构")
-    archetypes = (profile.get("chapter_policy") or {}).get("archetypes", {})
-    insert_at = body.index(span[0]) if span else low
+        if source_archive is not None:
+            pristine_root = load_part(source_archive, "word/document.xml")
+            analysis = analyze_body_span_sections(pristine_root, fixed_headings, archive=source_archive)
+            if analysis["status"] != "homogeneous":
+                raise ProfileError("动态章节范围内存在异构分节符，暂不支持编辑章节结构：" + analysis["reason"])
+            collapse_meta = analysis
+        else:
+            # Defense-in-depth when caller only supplies the already-verified profile.
+            actual_internal = [
+                pre_body.index(node) for node in span
+                if node in pre_body
+                and (node.tag == qn("w:sectPr") or node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None)
+            ]
+            if actual_internal != policy.get("internal_sect_indices"):
+                raise ProfileError("动态章节范围内的分节符与已确认母版不一致")
+            collapse_meta = {
+                "collapsed_count": int(policy.get("collapsed_section_count", 0)),
+                "insert_synthetic_boundary": bool(policy.get("insert_synthetic_boundary")),
+                "internal_sect_indices": actual_internal,
+                "trailing_sect_index": policy.get("trailing_sect_index"),
+                "copy_pg_num_attrib": policy.get("copy_pg_num_attrib"),
+                "copy_default_header_rid": policy.get("copy_default_header_rid"),
+                "copy_default_footer_rid": policy.get("copy_default_footer_rid"),
+            }
+        collapsed_section_count = collapse_meta["collapsed_count"]
+    archetypes = policy.get("archetypes", {})
+    insert_at = body.index(span[0]) if span else live_low
+    first_internal_sect_pr = None
+    if collapse_meta is not None:
+        for node in span:
+            sp = node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+            if sp is not None:
+                first_internal_sect_pr = copy.deepcopy(sp)
+                break
+        if not collapse_meta["insert_synthetic_boundary"]:
+            trailing_idx = collapse_meta["trailing_sect_index"]
+            if trailing_idx is None or not 0 <= trailing_idx < len(pre_body):
+                raise ProfileError("正文结尾分节符已失效")
+            trailing_node = pre_body[trailing_idx]
+            trailing_sect_pr = trailing_node if trailing_node.tag == qn("w:sectPr") else trailing_node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+            if trailing_sect_pr is None:
+                raise ProfileError("正文结尾分节符已失效")
+            _merge_section_props_into_trailing(
+                trailing_sect_pr,
+                pg_num_attrib=collapse_meta["copy_pg_num_attrib"],
+                header_rid=collapse_meta["copy_default_header_rid"],
+                footer_rid=collapse_meta["copy_default_footer_rid"],
+            )
     for node in span:
         body.remove(node)
     dynamic = [h for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    seen_h1 = False
     for offset, heading in enumerate(dynamic):
         archetype = archetypes[heading["kind"]]
         sample_heading = next(h for h in fixed_headings if h["key"] == archetype["sample_key"])
-        sample_node = original[sample_heading["index"]]
+        sample_node = pre_body[sample_heading["index"]]
         numbering_automatic = bool((archetype.get("numbering") or {}).get("automatic"))
         paragraph = _clone_archetype_title_paragraph(
             sample_node, heading["title"], heading["title_properties"], numbering_automatic)
+        if collapse_meta is not None and heading["kind"] == "heading1":
+            if seen_h1:
+                _set_page_break_before(paragraph)
+            seen_h1 = True
         body.insert(insert_at + offset, paragraph)
         heading["index"] = insert_at + offset
-    delta = len(dynamic) - len(span)
+    inserted_count = len(dynamic)
+    if collapse_meta is not None and collapse_meta["insert_synthetic_boundary"]:
+        if first_internal_sect_pr is None:
+            raise ProfileError("正文内部缺少可折叠的分节符")
+        _merge_section_props_into_trailing(
+            first_internal_sect_pr,
+            pg_num_attrib=collapse_meta["copy_pg_num_attrib"],
+            header_rid=collapse_meta["copy_default_header_rid"],
+            footer_rid=collapse_meta["copy_default_footer_rid"],
+        )
+        boundary_p = OxmlElement("w:p")
+        boundary_ppr = OxmlElement("w:pPr")
+        boundary_ppr.append(first_internal_sect_pr)
+        boundary_p.append(boundary_ppr)
+        body.insert(insert_at + inserted_count, boundary_p)
+        inserted_count += 1
+    post_index_by_id = {id(node): idx for idx, node in enumerate(body)}
     for position, heading in enumerate(headings):
-        if heading["kind"] not in _BODY_HEADING_KINDS and heading.get("index", -1) > high:
-            headings[position] = {**heading, "index": heading["index"] + delta}
+        if heading["kind"] in _BODY_HEADING_KINDS or heading["kind"] == "toc":
+            continue
+        old_idx = heading.get("index", -1)
+        if 0 <= old_idx < len(pre_body):
+            live_idx = post_index_by_id.get(id(pre_body[old_idx]))
+            if live_idx is not None:
+                headings[position] = {**heading, "index": live_idx}
+    return collapsed_section_count
 
 
 def _apply_semantic_cover_slots(root, ns, profile, meta):
@@ -466,7 +600,7 @@ def _apply_semantic_cover_slots(root, ns, profile, meta):
         paragraph.append(control("pg-semantic-field:" + slot["field_key"], list(content)[1:]))
 
 
-def prepare_source(root, profile, meta=None, *, effective_headings=None, structure_edited=False):
+def prepare_source(root, profile, meta=None, *, effective_headings=None, structure_edited=False, source_archive=None):
     """Apply the approved editable boundaries; all other source nodes stay in order."""
     apply_page_layout(root, profile.get("policy_layout_overrides"))
     body = root.find(qn("w:body"))
@@ -567,8 +701,11 @@ def prepare_source(root, profile, meta=None, *, effective_headings=None, structu
         paragraph.append(control("pg-field:" + field["key"], list(content)[1:]))
     _apply_semantic_cover_slots(root, ns, profile, meta)
     headings = profile["headings"] if effective_headings is None else effective_headings
+    collapsed_section_count = 0
     if structure_edited:
-        _place_dynamic_body_headings(body, profile, headings)
+        collapsed_section_count = _place_dynamic_body_headings(
+            body, profile, headings, pre_toc_body=original, source_archive=source_archive,
+        )
         original = list(body)
     if profile.get("toc_active"):
         toc_levels={entry["target_key"]:entry["level"] for entry in profile.get("toc_entries",[])}
@@ -668,7 +805,10 @@ def prepare_source(root, profile, meta=None, *, effective_headings=None, structu
         paragraph.insert(paragraph.index(ppr)+1 if ppr is not None else 0,start)
         paragraph.append(end)
     from app.services.page_number_policy import apply_page_number_sections
-    apply_page_number_sections(root, profile.get("body_page_number_policy"))
+    apply_page_number_sections(
+        root, profile.get("body_page_number_policy"),
+        collapsed_section_count=collapsed_section_count,
+    )
     return root
 
 
@@ -708,7 +848,8 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
         source_root = load_part(zf, "word/document.xml")
         boxes = {h["key"]: h["page_box_cm"] for h in headings}
         root = prepare_source(source_root, profile, project.meta,
-                               effective_headings=headings, structure_edited=structure_edited)
+                               effective_headings=headings, structure_edited=structure_edited,
+                               source_archive=zf)
         parts = {name: zf.read(name) for name in zf.namelist()}
     # Character indents in Word use a paragraph style's base font size.
     # Use a source-default-derived style per frozen region size, and apply it

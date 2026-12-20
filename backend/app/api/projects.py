@@ -775,7 +775,7 @@ def _apply_imported_docx(proj: WritingProject, imported: dict, created_paths: li
         target = None
         if imported_type in {SectionType.ABSTRACT.value, SectionType.ENGLISH_ABSTRACT.value,
                              SectionType.REFERENCES.value, SectionType.ACKNOWLEDGEMENT.value,
-                             SectionType.APPENDIX.value}:
+                             SectionType.APPENDIX.value, SectionType.DECLARATION.value}:
             target = next((section for section in candidates
                            if section.key not in used and section.type == imported_type), None)
         if target is None and title:
@@ -871,7 +871,7 @@ def _apply_imported_docx(proj: WritingProject, imported: dict, created_paths: li
                 if not master_bound and (imported_type in heading_types or imported_type in {
                     SectionType.ABSTRACT.value, SectionType.ENGLISH_ABSTRACT.value,
                     SectionType.REFERENCES.value, SectionType.ACKNOWLEDGEMENT.value,
-                    SectionType.APPENDIX.value,
+                    SectionType.APPENDIX.value, SectionType.DECLARATION.value,
                 }):
                     target.type = imported_type
             used.add(target.key)

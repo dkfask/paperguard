@@ -158,7 +158,7 @@ def _style_for(project_section, template: PaperTemplate, block_index: int) -> Te
         return node.style
     # Section titles with special semantic roles use heading1 formatting;
     # paragraphs inside heading sections use body formatting.
-    if block_index == -1 and kind in {"references", "acknowledgement", "appendix"}:
+    if block_index == -1 and kind in {"references", "acknowledgement", "appendix", "declaration"}:
         return template.styles.get("heading1") or TextStyle()
     block_kind = str(getattr(project_section.paragraphs[block_index].type, "value", project_section.paragraphs[block_index].type)) if block_index >= 0 else ""
     if block_kind == "paragraph":
@@ -183,7 +183,7 @@ def _style_for(project_section, template: PaperTemplate, block_index: int) -> Te
     style = template.styles.get(key) or template.styles.get("body") or TextStyle()
     # In the legacy exporter, pagination for bibliography/acknowledgement/
     # appendix sections belongs to the section heading, not every body entry.
-    if block_index >= 0 and kind in {"references", "acknowledgement", "appendix"} and style.page_break_before:
+    if block_index >= 0 and kind in {"references", "acknowledgement", "appendix", "declaration"} and style.page_break_before:
         style = style.model_copy(update={"page_break_before": False})
     return style
 
@@ -424,7 +424,7 @@ def _section_layout_cm(section) -> dict[str, float | None]:
 def _expected_section_page_formats(template: PaperTemplate, project: WritingProject) -> tuple[dict[int, str | None] | None, bool]:
     cover_expected = bool(template.cover_blocks or template.meta_fields)
     front_types = {"abstract", "english_abstract", "keywords", "english_keywords", "toc"}
-    body_types = {"heading1", "heading2", "heading3", "body", "references", "acknowledgement", "appendix"}
+    body_types = {"heading1", "heading2", "heading3", "body", "references", "acknowledgement", "appendix", "declaration"}
     kinds = [str(getattr(section.type, "value", section.type)) for section in project.sections]
     has_front = any(kind in front_types for kind in kinds) or any(
         str(getattr(node.type, "value", node.type)) == "toc" for node in _flatten(template.sections)
@@ -1029,7 +1029,7 @@ def inspect_docx_output(
             check("structure.required_section", "pass", obj=f"section:{node.key}", expected={"type": node_kind, "present": True}, actual={"type": node_kind, "title": section.title}, evidence="required section identity and type resolved by stable section key")
             if not section.title.strip():
                 check("structure.required_title", "fail", obj=f"section:{node.key}", expected="non-empty section title", actual=section.title, evidence="required title is empty in the project snapshot")
-            if node_kind in {"abstract", "english_abstract", "keywords", "english_keywords", "body", "references", "acknowledgement", "appendix"}:
+            if node_kind in {"abstract", "english_abstract", "keywords", "english_keywords", "body", "references", "acknowledgement", "appendix", "declaration"}:
                 has_content = any(
                     (
                         str(getattr(block.type, "value", block.type)) == "paragraph"
@@ -1107,7 +1107,7 @@ def inspect_docx_output(
         if block_index == -1:
             kind = str(getattr(section.type, "value", section.type))
             expected_heading_level = {"heading1": "Heading 1", "heading2": "Heading 2", "heading3": "Heading 3"}.get(kind)
-            if kind in {"references", "acknowledgement", "appendix"}:
+            if kind in {"references", "acknowledgement", "appendix", "declaration"}:
                 expected_heading_level = "Heading 1"
             if expected_heading_level:
                 actual_style_name = paragraph.style.name if paragraph.style else None

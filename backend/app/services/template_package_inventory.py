@@ -195,18 +195,44 @@ def inventory_template_package(data: bytes, allowlist: dict[str, Any] | None = N
             ):
                 finding("unknown_field", part, location, operation=operation)
 
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)):
-            raise ValueError("模板含重复部件路径")
-        if any(name.startswith(("/", "\\")) or "\\" in name or name != posixpath.normpath(name)
-               or name == ".." or name.startswith("../") for name in names):
+    def _validate_safe_dir_entry(info: zipfile.ZipInfo) -> str:
+        name = info.filename
+        if (not name.endswith("/") or not info.is_dir() or name.startswith(("/", "\\"))
+                or "\\" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)):
             raise ValueError("模板含无效部件路径")
+        if info.file_size != 0:
+            raise ValueError("模板含非空目录条目，无法确认包部件")
+        stripped = name.rstrip("/")
+        if not stripped or any(segment in {"", ".", ".."} for segment in stripped.split("/")):
+            raise ValueError("模板含无效部件路径")
+        normalized = posixpath.normpath(stripped)
+        if normalized != stripped or normalized == ".." or normalized.startswith("../"):
+            raise ValueError("模板含无效部件路径")
+        return normalized + "/"
+
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        raw_names = [info.filename for info in infos]
+        if len(raw_names) != len(set(raw_names)):
+            raise ValueError("模板含重复部件路径")
+        names: list[str] = []
+        seen_dirs: set[str] = set()
+        for info in infos:
+            name = info.filename
+            if info.is_dir() or name.endswith("/"):
+                normalized_dir = _validate_safe_dir_entry(info)
+                if normalized_dir in seen_dirs:
+                    raise ValueError("模板含重复部件路径")
+                seen_dirs.add(normalized_dir)
+                continue
+            if (name.startswith(("/", "\\")) or "\\" in name
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+                    or name != posixpath.normpath(name)
+                    or name == ".." or name.startswith("../")):
+                raise ValueError("模板含无效部件路径")
+            names.append(name)
         defaults, overrides = _content_types(archive.read("[Content_Types].xml"))
         for name in sorted(names):
-            info = archive.getinfo(name)
-            if info.is_dir():
-                raise ValueError("模板含目录条目，无法确认包部件")
             content = archive.read(name)
             content_type = "application/xml" if name == "[Content_Types].xml" else _part_content_type(name, defaults, overrides)
             is_xml = _is_xml_part(name, content_type)

@@ -29,6 +29,7 @@ class SectionType(str, Enum):
     REFERENCES = "references"       # 参考文献
     ACKNOWLEDGEMENT = "acknowledgement"  # 致谢
     APPENDIX = "appendix"           # 附录
+    DECLARATION = "declaration"     # 原创承诺书 / 声明 / 授权书
 
 
 class Align(str, Enum):
@@ -156,6 +157,9 @@ DEFAULT_STYLES: dict[str, TextStyle] = {
     "appendix": TextStyle(font_zh="宋体", size_pt=12.0, align=Align.JUSTIFY,
                           line_spacing=1.5, first_line_indent_chars=2.0,
                           page_break_before=True),
+    "declaration": TextStyle(font_zh="宋体", size_pt=12.0, align=Align.JUSTIFY,
+                             line_spacing=1.5, first_line_indent_chars=2.0,
+                             page_break_before=True),
     # 图表规范
     "figure_caption": TextStyle(font_zh="宋体", size_pt=10.5, align=Align.CENTER,
                                 space_before_pt=6.0, space_after_pt=12.0),

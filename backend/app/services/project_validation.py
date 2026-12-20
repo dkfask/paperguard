@@ -79,7 +79,7 @@ def validate_heading_hierarchy(sections: list) -> list[str]:
             if title and not has_section:
                 parent = "二级" if has_chapter else "一级和二级"
                 issues.append(f"三级标题「{title}」缺少有效的{parent}标题，请补充上级标题或调整级别")
-        elif section_type in (SectionType.REFERENCES.value, SectionType.ACKNOWLEDGEMENT.value, SectionType.APPENDIX.value):
+        elif section_type in (SectionType.REFERENCES.value, SectionType.ACKNOWLEDGEMENT.value, SectionType.APPENDIX.value, SectionType.DECLARATION.value):
             has_chapter = bool(title)
             has_section = False
         elif section_type != SectionType.BODY.value:

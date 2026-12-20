@@ -276,11 +276,25 @@ def verify_profile(template: PaperTemplate, source: bytes | None) -> dict:
     legacy_candidates = [item for item in (profile.get("content_rule_review") or {}).get("manual_items", [])
                          if is_digit_font_instruction(item.get("source_text", ""))]
     digit_rule = profile.get("digit_font_rule")
+    spec_digit_rule_valid = (
+        isinstance(digit_rule, dict)
+        and digit_rule.get("origin") == "spec_conflict_resolution"
+        and digit_rule.get("rule_id") == "spec_conflict:digit_latin_font_mismatch"
+        and isinstance(digit_rule.get("font"), str)
+        and bool(digit_rule["font"].strip())
+        and len(digit_rule["font"]) <= 128
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in digit_rule["font"])
+        and (profile.get("resolved_spec_conflicts") or {}).get("digit_latin_font_mismatch") == "use_spec"
+        and (profile.get("applied_conflict_resolutions") or {}).get("digit_latin_font_mismatch") == {
+            "decision": "use_spec", "effect": "applied_spec_digit_font_rule",
+        }
+    )
     if (digit_candidates or legacy_candidates) and not digit_rule:
         raise ProfileError("模板中的数字字体规则尚未确认，请重新预览并确认后发布")
-    if digit_rule and (len(digit_candidates) != 1
-                       or profile.get("confirmed_digit_font_rule_ids") != [digit_candidates[0].get("rule_id")]
-                       or digit_rule != digit_candidates[0]):
+    if digit_rule and not spec_digit_rule_valid and (
+            len(digit_candidates) != 1
+            or profile.get("confirmed_digit_font_rule_ids") != [digit_candidates[0].get("rule_id")]
+            or digit_rule != digit_candidates[0]):
         raise ProfileError("模板数字字体规则与确认记录不一致")
     if profile.get("content_requirements"):
         if (profile.get("content_rule_compiler_version") not in {"template-content-rules/1", "template-content-rules/2"}
@@ -555,6 +569,342 @@ def _automatic_heading_evidence(source: bytes, source_nodes: dict) -> tuple[dict
 
 
 _BODY_HEADING_KINDS = ("heading1", "heading2", "heading3")
+_HEADER_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+_FOOTER_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+_NON_TRIVIAL_HF_TAGS = {"tbl", "drawing", "pict", "txbxContent", "object"}
+_SPEC_QUOTED_FONT_RE = re.compile(r'["“\'「]([^"”\'」\n]{1,64})["”\'」]\s*字体')
+_SPEC_NAMED_FONT_RE = re.compile(r"(?:使用|采用|统一为|改为)\s*([A-Za-z][A-Za-z0-9 _\-\x00-\x1f\x7f]{0,60}?)\s*字体")
+
+
+def _extract_spec_digit_font(conflict) -> str:
+    """Parse the requested Latin/digit font from a conflict record, failing closed on invalid names."""
+    from app.services.digit_font_rules import DIGIT_FONT
+    from app.services.template_dual_source import _spec_font_name
+
+    if conflict is None:
+        return DIGIT_FONT
+    evidence = conflict.spec_evidence or ""
+    description = conflict.description or ""
+    for text in (evidence, description):
+        quoted = _SPEC_QUOTED_FONT_RE.search(text)
+        if quoted:
+            raw_font = quoted.group(1)
+            if not raw_font.strip() or len(raw_font.strip()) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_font):
+                raise ProfileError("规范数字字体名称无效")
+            return raw_font.strip()
+        known = _spec_font_name(text)
+        if known:
+            return known
+        named = _SPEC_NAMED_FONT_RE.search(text)
+        if named:
+            raw_font = named.group(1)
+            if not raw_font.strip() or len(raw_font.strip()) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_font):
+                raise ProfileError("规范数字字体名称无效")
+            return raw_font.strip()
+    return DIGIT_FONT
+
+
+def _hf_part_signature(part_root) -> tuple:
+    """Canonical content signature for a header/footer XML part.
+
+    Collapses cached field result text (e.g. PAGE cached '3' vs '15') to its
+    field operation token so sections sharing the same dynamic PAGE header or
+    footer compare equal, while differing literal text, field ops, tables, or
+    drawings compare unequal.
+    """
+    if part_root is None:
+        return ("missing",)
+    tokens: list[Any] = []
+    for child in part_root:
+        local = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
+        if local != "p":
+            tokens.append(("non_p", local, _canonical_xml_no_rsid(child)))
+            continue
+        p_tokens: list[Any] = []
+        state: str | None = None
+        instr = ""
+        for node in child.iter():
+            if not isinstance(node.tag, str):
+                continue
+            tag = node.tag.rsplit("}", 1)[-1]
+            if tag in _NON_TRIVIAL_HF_TAGS:
+                p_tokens.append(("obj", tag, _canonical_xml_no_rsid(node)))
+            elif tag == "fldSimple":
+                op_match = re.match(r"^\s*([A-Za-z]+)", node.get(qn("w:instr"), "") or "")
+                p_tokens.append(("fld", op_match.group(1).upper() if op_match else ""))
+            elif tag == "fldChar":
+                ftype = node.get(qn("w:fldCharType"))
+                if ftype == "begin":
+                    state, instr = "instr", ""
+                elif ftype == "separate":
+                    op_match = re.match(r"^\s*([A-Za-z]+)", instr)
+                    p_tokens.append(("fld", op_match.group(1).upper() if op_match else ""))
+                    state = "result"
+                elif ftype == "end":
+                    state = None
+            elif tag == "instrText" and state == "instr":
+                instr += node.text or ""
+            elif tag == "t" and state is None:
+                if any(a.tag == qn("w:fldSimple") for a in node.iterancestors()):
+                    continue
+                val = node.text or ""
+                if val:
+                    p_tokens.append(("t", val))
+        # Trim outer whitespace only around literal paragraph runs.
+        merged = []
+        for item in p_tokens:
+            if item[0] == "t" and merged and merged[-1][0] == "t":
+                merged[-1] = ("t", merged[-1][1] + item[1])
+            else:
+                merged.append(item)
+        if merged:
+            normalized = []
+            for item in merged:
+                if item[0] == "t":
+                    txt = re.sub(r"\s+", " ", item[1]).strip()
+                    if txt:
+                        normalized.append(("t", txt))
+                else:
+                    normalized.append(item)
+            if normalized:
+                tokens.append(("p", tuple(normalized)))
+    return tuple(tokens)
+
+
+def _canonical_xml_no_rsid(node) -> tuple:
+    tag = node.tag.rsplit("}", 1)[-1] if isinstance(node.tag, str) else ""
+    attrs = tuple(sorted(
+        (k, v) for k, v in node.attrib.items()
+        if not k.rsplit("}", 1)[-1].startswith("rsid")
+    ))
+    return (tag, attrs, (node.text or "").strip(), tuple(
+        _canonical_xml_no_rsid(c) for c in node if isinstance(c.tag, str)
+    ))
+
+
+def _bool_element_on(node) -> bool:
+    if node is None:
+        return False
+    return (node.get(qn("w:val"), "1") or "1").strip().lower() not in {"0", "false", "off"}
+
+
+def _sect_geometry(sect_pr) -> dict[str, Any]:
+    stype_el = sect_pr.find(qn("w:type"))
+    sec_type = (stype_el.get(qn("w:val"), "nextPage") if stype_el is not None else "nextPage") or "nextPage"
+    pgsz = sect_pr.find(qn("w:pgSz"))
+    sz_tuple = (
+        pgsz.get(qn("w:w"), "") if pgsz is not None else "",
+        pgsz.get(qn("w:h"), "") if pgsz is not None else "",
+        (pgsz.get(qn("w:orient"), "") or "portrait") if pgsz is not None else "portrait",
+    )
+    pgmar = sect_pr.find(qn("w:pgMar"))
+    mar_tuple = tuple(
+        pgmar.get(qn(f"w:{attr}"), "") if pgmar is not None else ""
+        for attr in ("top", "right", "bottom", "left", "header", "footer", "gutter")
+    )
+    cols = sect_pr.find(qn("w:cols"))
+    if cols is not None:
+        cols_tuple = (
+            cols.get(qn("w:num"), "1") or "1",
+            cols.get(qn("w:space"), "") or "",
+            cols.get(qn("w:sep"), "") or "",
+            cols.get(qn("w:equalWidth"), "") or "",
+            tuple(_canonical_xml_no_rsid(c) for c in cols.findall(qn("w:col"))),
+        )
+    else:
+        cols_tuple = ("1", "", "", "", ())
+    title_pg = _bool_element_on(sect_pr.find(qn("w:titlePg")))
+    pgnum = sect_pr.find(qn("w:pgNumType"))
+    pgnum_fmt = pgnum.get(qn("w:fmt")) if pgnum is not None else None
+    pgnum_start = pgnum.get(qn("w:start")) if pgnum is not None else None
+    return {
+        "type": sec_type, "pgSz": sz_tuple, "pgMar": mar_tuple, "cols": cols_tuple,
+        "titlePg": title_pg, "pgNumFmt": pgnum_fmt, "pgNumStart": pgnum_start,
+        "pgNumAttrib": dict(pgnum.attrib) if pgnum is not None else None,
+    }
+
+
+def analyze_body_span_sections(
+    root,
+    headings: list[dict],
+    *,
+    archive: zipfile.ZipFile | None = None,
+    settings_root=None,
+) -> dict[str, Any]:
+    """Analyze w:sectPr breaks inside the dynamic body heading span.
+
+    Returns a dict describing whether dynamic_archetype is allowed:
+    - status == "none": zero internal body section breaks (preserve exact current path).
+    - status == "homogeneous": all body sections share identical nextPage portrait/page
+      geometry, margins, columns, no titlePg/odd-even mismatch, identical effective
+      header/footer content, and at most the first body section restarts pgNumType.
+    - status == "heterogeneous": fail-closed downgrade to fixed (with ``reason``).
+    """
+    body = root.find(qn("w:body"))
+    if body is None:
+        return {"status": "none", "internal_count": 0, "collapsed_count": 0, "reason": ""}
+    body_entries = [h for h in headings if h["kind"] in _BODY_HEADING_KINDS]
+    if not body_entries:
+        return {"status": "none", "internal_count": 0, "collapsed_count": 0, "reason": ""}
+    low = min(h["index"] for h in body_entries)
+    high = max(h["index"] for h in body_entries)
+
+    children = list(body)
+    inherited_h: dict[str, str] = {}
+    inherited_f: dict[str, str] = {}
+    all_sects: list[dict[str, Any]] = []
+    for doc_idx, node in enumerate(children):
+        is_direct = node.tag == qn("w:sectPr")
+        sect_pr = node if is_direct else node.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
+        if sect_pr is None:
+            continue
+        for ref in sect_pr.findall(qn("w:headerReference")):
+            rtype = ref.get(qn("w:type"))
+            rid = ref.get(qn("r:id"))
+            if rtype and rid:
+                inherited_h[rtype] = rid
+        for ref in sect_pr.findall(qn("w:footerReference")):
+            rtype = ref.get(qn("w:type"))
+            rid = ref.get(qn("r:id"))
+            if rtype and rid:
+                inherited_f[rtype] = rid
+        all_sects.append({
+            "doc_idx": doc_idx,
+            "is_direct": is_direct,
+            "sect_pr": sect_pr,
+            "geom": _sect_geometry(sect_pr),
+            "effective_header_refs": dict(inherited_h),
+            "effective_footer_refs": dict(inherited_f),
+        })
+
+    internal_sects = [s for s in all_sects if low <= s["doc_idx"] <= high]
+    if not internal_sects:
+        return {"status": "none", "internal_count": 0, "collapsed_count": 0, "reason": ""}
+    if any(s["is_direct"] for s in internal_sects):
+        return {
+            "status": "heterogeneous", "internal_count": len(internal_sects),
+            "collapsed_count": 0, "reason": "正文范围内包含文档末尾分节符",
+        }
+    trailing_sect = next((s for s in all_sects if s["doc_idx"] > high), None)
+    if trailing_sect is None:
+        return {
+            "status": "heterogeneous", "internal_count": len(internal_sects),
+            "collapsed_count": 0, "reason": "正文范围缺少可合并的结尾分节符",
+        }
+
+    back_after_high = [h for h in headings if h["kind"] not in _BODY_HEADING_KINDS and h["index"] > high]
+    next_back_idx = min((h["index"] for h in back_after_high), default=None)
+    insert_synthetic = next_back_idx is not None and trailing_sect["doc_idx"] > next_back_idx
+    compare = internal_sects if insert_synthetic else internal_sects + [trailing_sect]
+
+    if settings_root is None and archive is not None:
+        settings_root = load_part(archive, "word/settings.xml")
+    even_odd_active = _bool_element_on(settings_root.find(qn("w:evenAndOddHeaders"))) if settings_root is not None else False
+
+    rels_by_id: dict[str, Any] = {}
+    if archive is not None:
+        rels_root = load_part(archive, "word/_rels/document.xml.rels")
+        if rels_root is not None:
+            rels_by_id = {el.get("Id"): el for el in rels_root}
+
+    hf_cache: dict[str, tuple] = {}
+
+    def _ref_signature(rid: str | None, expected_type: str) -> tuple:
+        if not rid:
+            return ("none",)
+        if archive is None:
+            return ("rid", rid)
+        if rid in hf_cache:
+            return hf_cache[rid]
+        rel = rels_by_id.get(rid)
+        target = rel.get("Target", "") if rel is not None else ""
+        if rel is None or rel.get("Type") != expected_type or rel.get("TargetMode") is not None or not target:
+            sig: tuple = ("unresolvable", rid)
+        else:
+            part_name = "word/" + target.lstrip("/")
+            sig = _hf_part_signature(load_part(archive, part_name))
+        hf_cache[rid] = sig
+        return sig
+
+    base = compare[0]
+    base_geom = base["geom"]
+    base_h_default = _ref_signature(base["effective_header_refs"].get("default"), _HEADER_REL_TYPE)
+    base_f_default = _ref_signature(base["effective_footer_refs"].get("default"), _FOOTER_REL_TYPE)
+    base_h_even = _ref_signature(base["effective_header_refs"].get("even"), _HEADER_REL_TYPE) if even_odd_active else None
+    base_f_even = _ref_signature(base["effective_footer_refs"].get("even"), _FOOTER_REL_TYPE) if even_odd_active else None
+
+    for pos, sec in enumerate(compare):
+        geom = sec["geom"]
+        if geom["type"] != "nextPage":
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": f"正文分节包含非分页分节符（{geom['type']}）",
+            }
+        if geom["pgSz"] != base_geom["pgSz"]:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的纸张大小或页面方向",
+            }
+        if geom["pgMar"] != base_geom["pgMar"]:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的页边距设置",
+            }
+        if geom["cols"] != base_geom["cols"]:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的分栏设置",
+            }
+        if geom["titlePg"]:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节启用了首页不同（titlePg）",
+            }
+        if geom["pgNumFmt"] != base_geom["pgNumFmt"]:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的页码格式",
+            }
+        if pos > 0 and geom["pgNumStart"] is not None:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节中途存在页码重置（pgNumType start）",
+            }
+        if _ref_signature(sec["effective_header_refs"].get("default"), _HEADER_REL_TYPE) != base_h_default:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的页眉内容",
+            }
+        if _ref_signature(sec["effective_footer_refs"].get("default"), _FOOTER_REL_TYPE) != base_f_default:
+            return {
+                "status": "heterogeneous", "internal_count": len(internal_sects),
+                "collapsed_count": 0, "reason": "正文分节包含不同的页脚内容",
+            }
+        if even_odd_active:
+            if _ref_signature(sec["effective_header_refs"].get("even"), _HEADER_REL_TYPE) != base_h_even:
+                return {
+                    "status": "heterogeneous", "internal_count": len(internal_sects),
+                    "collapsed_count": 0, "reason": "正文分节启用了奇偶页且偶数页页眉不一致",
+                }
+            if _ref_signature(sec["effective_footer_refs"].get("even"), _FOOTER_REL_TYPE) != base_f_even:
+                return {
+                    "status": "heterogeneous", "internal_count": len(internal_sects),
+                    "collapsed_count": 0, "reason": "正文分节启用了奇偶页且偶数页页脚不一致",
+                }
+
+    collapsed_count = len(internal_sects) - 1 if insert_synthetic else len(internal_sects)
+    return {
+        "status": "homogeneous",
+        "internal_count": len(internal_sects),
+        "collapsed_count": collapsed_count,
+        "insert_synthetic_boundary": insert_synthetic,
+        "internal_sect_indices": [s["doc_idx"] for s in internal_sects],
+        "trailing_sect_index": None if insert_synthetic else trailing_sect["doc_idx"],
+        "copy_pg_num_attrib": base_geom["pgNumAttrib"],
+        "copy_default_header_rid": base["effective_header_refs"].get("default"),
+        "copy_default_footer_rid": base["effective_footer_refs"].get("default"),
+        "reason": "",
+    }
 
 
 def _majority_value(values):
@@ -565,13 +915,19 @@ def _majority_value(values):
     return json.loads(counts.most_common(1)[0][0])
 
 
-def _compile_chapter_policy(headings: list[dict], request: ConfirmWritingProfile, automatic_headings: dict) -> dict:
+def _compile_chapter_policy(
+    headings: list[dict],
+    request: ConfirmWritingProfile,
+    automatic_headings: dict,
+    *,
+    section_analysis: dict[str, Any] | None = None,
+) -> dict:
     """Derive the dynamic-vs-fixed body chapter policy from the master's headings.
 
     Body chapters (heading1/heading2/heading3) become editable archetypes when
     valid examples exist and the teacher did not force "fixed"; every other
     role (cover, abstract, keywords, toc, references, acknowledgement,
-    appendix) always stays a fixed anchor.
+    appendix, declaration) always stays a fixed anchor.
     """
     body_heading_keys = [h["key"] for h in headings if h["kind"] in _BODY_HEADING_KINDS]
     fixed_roles = sorted({h["kind"] for h in headings if h["kind"] not in _BODY_HEADING_KINDS})
@@ -595,7 +951,33 @@ def _compile_chapter_policy(headings: list[dict], request: ConfirmWritingProfile
     has_body_archetypes = "heading1" in archetypes
     if request.chapter_policy_mode == "fixed" or not has_body_archetypes:
         return {"mode": "fixed", "archetypes": {}, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
-    return {"mode": "dynamic_archetype", "archetypes": archetypes, "fixed_roles": fixed_roles, "body_heading_keys": body_heading_keys}
+    analysis = section_analysis or {"status": "none", "internal_count": 0, "collapsed_count": 0, "reason": ""}
+    if analysis["status"] == "heterogeneous":
+        reason = analysis["reason"]
+        return {
+            "mode": "fixed",
+            "archetypes": {},
+            "fixed_roles": fixed_roles,
+            "body_heading_keys": body_heading_keys,
+            "body_section_break_mode": "heterogeneous_downgraded",
+            "chapter_policy_downgrade_reason": reason,
+        }
+    policy = {
+        "mode": "dynamic_archetype",
+        "archetypes": archetypes,
+        "fixed_roles": fixed_roles,
+        "body_heading_keys": body_heading_keys,
+    }
+    if analysis["status"] == "homogeneous":
+        policy["body_section_break_mode"] = "collapsed_homogeneous"
+        policy["collapsed_section_count"] = analysis["collapsed_count"]
+        policy["internal_sect_indices"] = analysis["internal_sect_indices"]
+        policy["trailing_sect_index"] = analysis["trailing_sect_index"]
+        policy["insert_synthetic_boundary"] = analysis["insert_synthetic_boundary"]
+        policy["copy_pg_num_attrib"] = analysis["copy_pg_num_attrib"]
+        policy["copy_default_header_rid"] = analysis["copy_default_header_rid"]
+        policy["copy_default_footer_rid"] = analysis["copy_default_footer_rid"]
+    return policy
 
 
 _PRIMARY_TOC_HEADINGS = {"目录", "contents"}
@@ -823,7 +1205,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             last_heading2 = None
         elif section.type == SectionType.HEADING2:
             last_heading2 = section
-        region_nodes = [n for n in spec.nodes if n.region == evidence.region and n.role in {"body", "abstract", "english_abstract", "references", "acknowledgement", "appendix"} and n.text.strip()]
+        region_nodes = [n for n in spec.nodes if n.region == evidence.region and n.role in {"body", "abstract", "english_abstract", "references", "acknowledgement", "appendix", "declaration"} and n.text.strip()]
         if section.type.value.startswith("heading"):
             # Short lists and instructions often differ from regular prose.
             # A local override needs more than a lone example; explicit reviewed
@@ -844,7 +1226,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
             properties = {k:v for k,v in properties.items() if k.startswith(("font.","paragraph."))}
         for rule_id, value in request.overrides.items():
             rule = rules[rule_id]
-            if rule.scope.get("region") == evidence.region and rule.scope.get("role") in ({section.type.value} if inline else {"body", "abstract", "english_abstract", "references", "acknowledgement", "appendix"}):
+            if rule.scope.get("region") == evidence.region and rule.scope.get("role") in ({section.type.value} if inline else {"body", "abstract", "english_abstract", "references", "acknowledgement", "appendix", "declaration"}):
                 properties[rule.property] = value
                 applied_rule_ids.add(rule_id)
         title_properties = copy.deepcopy(evidence.properties)
@@ -910,8 +1292,22 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         raise ProfileError("模板需要至少一个明确的正文或表单区域")
     if set(request.inline_label_overrides) - {h["key"] for h in headings if h["inline"]}:
         raise ProfileError("关键词标签无法绑定到已识别区域")
-    chapter_policy = _compile_chapter_policy(headings, request, automatic_headings)
+    with zipfile.ZipFile(io.BytesIO(source)) as archive:
+        body_section_analysis = analyze_body_span_sections(root, headings, archive=archive)
+    chapter_policy = _compile_chapter_policy(
+        headings, request, automatic_headings, section_analysis=body_section_analysis,
+    )
     candidate.allow_structure_edit = chapter_policy["mode"] == "dynamic_archetype"
+    managed_heading_locations = {
+        ("word/document.xml", h["instruction_removal"]["source_path"])
+        for h in headings
+        if h.get("instruction_removal") and h["instruction_removal"].get("source_path")
+    }
+    if managed_heading_locations and semantic_instruction_removals:
+        semantic_instruction_removals = [
+            removal for removal in semantic_instruction_removals
+            if (removal.get("part", "word/document.xml"), removal.get("location")) not in managed_heading_locations
+        ]
     # Resolve cover values without asking users to add programming placeholders.
     fields = []
     mapped_targets: dict[str, str] = {}
@@ -1023,16 +1419,17 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                "semantic_instruction_removals": semantic_instruction_removals}
     # Phase P1-4a fix: a teacher's use_spec decision on the digit/Latin font
     # conflict must actually drive the compiled profile, not just get stored.
-    # Only fills in when nothing else already set a rule -- an explicit
-    # confirmed_digit_font_rule_ids choice still wins.
-    if request.resolved_conflicts.get("digit_latin_font_mismatch") == "use_spec" and not profile["digit_font_rule"]:
+    # Applies the parsed spec font even if the master previously had a
+    # different digit font rule (while explicit invalid font names fail closed).
+    if request.resolved_conflicts.get("digit_latin_font_mismatch") == "use_spec":
         spec_digit_conflict = conflicts_by_code.get("digit_latin_font_mismatch")
+        resolved_digit_font = _extract_spec_digit_font(spec_digit_conflict)
         profile["digit_font_rule"] = {
             "rule_id": "spec_conflict:digit_latin_font_mismatch",
             "source_text": spec_digit_conflict.spec_evidence if spec_digit_conflict else "",
             "source_node_ids": list(spec_digit_conflict.node_ids) if spec_digit_conflict else [],
             "source_path": "", "source_part": "word/document.xml",
-            "font": DIGIT_FONT, "origin": "spec_conflict_resolution",
+            "font": resolved_digit_font, "origin": "spec_conflict_resolution",
         }
     # Freeze mapped headings and the source TOC region. The Office worker
     # rebuilds its rows from the refreshed document instead of patching old runs.
@@ -1139,7 +1536,10 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         text = evidence.text.strip()
         page_match = re.search(r"([0-9ivxlcdmIVXLCDM]+)\s*$", text)
         if not page_match:
-            raise ProfileError("目录条目缺少可识别的页码：" + text[:80])
+            raise ProfileError(
+                f"目录条目存在损坏书签或缺少可识别页码：{text[:80]}；"
+                "请先在 Word 中右键目录 → 更新域 → 更新整个目录并保存后重新上传"
+            )
         label = text[:page_match.start()].rstrip()
         level = toc_level(evidence.details.get("style_id", ""))
         if level is None:
@@ -1321,7 +1721,7 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     return candidate
 
 
-def freeze_protected_structure(root, profile, *, effective_headings=None, structure_edited=False):
+def freeze_protected_structure(root, profile, *, effective_headings=None, structure_edited=False, source_archive=None):
     """Freeze fixed structure independently of all later student content.
 
     When ``structure_edited`` is True, this recomputes the expected static
@@ -1335,7 +1735,8 @@ def freeze_protected_structure(root, profile, *, effective_headings=None, struct
     for heading in profile["headings"]:
         heading["page_box_cm"] = list(page_box(root,heading["index"]))
     prepared = prepare_source(copy.deepcopy(root),profile,
-                               effective_headings=effective_headings, structure_edited=structure_edited)
+                               effective_headings=effective_headings, structure_edited=structure_edited,
+                               source_archive=source_archive)
     for content in prepared.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",namespaces=NS):
         for node in list(content):
             content.remove(node)

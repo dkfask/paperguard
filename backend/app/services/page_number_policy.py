@@ -266,12 +266,13 @@ def compile_page_number_policy(archive: zipfile.ZipFile, root, headings, setting
             "footer_format": footer_format, "even_footer_format": even_footer_format}
 
 
-def apply_page_number_sections(root, policy):
+def apply_page_number_sections(root, policy, *, collapsed_section_count: int = 0):
     if not policy:
         return
     found = sections(root)
     start = policy["body_section_start"]
-    if len(found) != policy["section_count"] or not 0 <= start < len(found):
+    expected_count = policy["section_count"] - collapsed_section_count
+    if len(found) != expected_count or not 0 <= start < len(found):
         raise ProfileError("正文页码分节映射已变化")
     for section in found[start:]:
         refs = [ref for ref in section.findall(qn("w:footerReference")) if ref.get(qn("w:type")) == "default"]
