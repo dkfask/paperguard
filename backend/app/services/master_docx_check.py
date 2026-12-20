@@ -65,6 +65,114 @@ def _xpath_namespaces(*roots) -> dict[str, str]:
     return namespaces
 
 
+_FLOATING_SEMANTIC_LOCAL_NAMES = {"AlternateContent", "drawing", "pict", "txbxContent", "textbox", "wsp"}
+_IGNORED_SIGNATURE_ATTR_LOCAL_NAMES = {"id", "paraId", "textId", "rsidR", "rsidP", "rsidRDefault", "rsidRPr"}
+
+
+def _normalize_semantic_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _semantic_node_text(element) -> str:
+    return _normalize_semantic_text("".join(t.text or "" for t in element.findall(".//" + qn("w:t"))))
+
+
+def _is_floating_semantic_node(element) -> bool:
+    if etree.QName(element).localname in _FLOATING_SEMANTIC_LOCAL_NAMES:
+        return True
+    return any(etree.QName(anc).localname in {"AlternateContent", "drawing", "pict"} for anc in element.iterancestors())
+
+
+def _semantic_structure_signature(element) -> tuple:
+    attrs = tuple(sorted(
+        (key, value) for key, value in element.attrib.items()
+        if etree.QName(key).localname not in _IGNORED_SIGNATURE_ATTR_LOCAL_NAMES
+    ))
+    return (
+        etree.QName(element).localname,
+        attrs,
+        tuple(_semantic_structure_signature(child) for child in element),
+    )
+
+
+def _semantic_instruction_removal_leaks(source_root, output_root, semantic_removals: list[dict]) -> list[dict]:
+    """Verify removed semantic instruction nodes are absent from rendered XML.
+
+    Positional source XPaths cannot be evaluated against a shifted output tree,
+    so each grounded removal is fingerprinted from ``source_root`` and verified
+    by count across ``output_root`` (same tag + normalized text, or structural
+    signature for empty floating containers). Fail-closed if a location fails
+    to parse/evaluate or is missing from ``source_root``.
+    """
+    source_ns = _xpath_namespaces(source_root)
+    leaks: list[dict] = []
+    # Deduplicate counted source elements so overlapping XPaths cannot double-subtract.
+    seen_source_nodes: set[int] = set()
+    removed_counts: Counter = Counter()
+    key_removals: dict[tuple, list[dict]] = defaultdict(list)
+    tags_needed: set[str] = set()
+    need_structure_tags: set[str] = set()
+
+    for removal in semantic_removals:
+        source_nodes = source_root.xpath(removal["location"], namespaces=source_ns)
+        if not source_nodes:
+            leaks.append({
+                "node_id": removal["node_id"],
+                "location": removal["location"],
+                "reason": "missing_in_source",
+            })
+            continue
+        removal_entry = {"node_id": removal["node_id"], "location": removal["location"]}
+        for node in source_nodes:
+            text = _semantic_node_text(node)
+            if text:
+                key = ("text", node.tag, text)
+            elif _is_floating_semantic_node(node):
+                key = ("structure", node.tag, _semantic_structure_signature(node))
+                need_structure_tags.add(node.tag)
+            else:
+                # Non-floating empty node (e.g. bare w:p skeleton) carries no instructional text.
+                continue
+            tags_needed.add(node.tag)
+            if id(node) not in seen_source_nodes:
+                seen_source_nodes.add(id(node))
+                removed_counts[key] += 1
+            if removal_entry not in key_removals[key]:
+                key_removals[key].append(removal_entry)
+
+    if not removed_counts:
+        return leaks
+
+    def _count_matching(tree_root) -> Counter:
+        counts: Counter = Counter()
+        for tag in tags_needed:
+            want_struct = tag in need_structure_tags
+            for elem in tree_root.iter(tag):
+                text = _semantic_node_text(elem)
+                if text:
+                    key = ("text", tag, text)
+                    if key in removed_counts:
+                        counts[key] += 1
+                elif want_struct:
+                    key = ("structure", tag, _semantic_structure_signature(elem))
+                    if key in removed_counts:
+                        counts[key] += 1
+        return counts
+
+    source_counts = _count_matching(source_root)
+    output_counts = _count_matching(output_root)
+    reported: set[tuple[str, str]] = set()
+    for key, removed in removed_counts.items():
+        allowed = max(0, source_counts[key] - removed)
+        if output_counts[key] > allowed:
+            for entry in key_removals[key]:
+                ident = (entry["node_id"], entry["location"])
+                if ident not in reported:
+                    reported.add(ident)
+                    leaks.append(entry)
+    return leaks
+
+
 def _toc_row_parent_matches_profile(paragraph, body, profile):
     """Accept directory rows only in the container confirmed by the master profile."""
     from app.services.office_layout import _accepted_toc_anchor_parent, _is_body_toc_gallery_sdt
@@ -1138,13 +1246,7 @@ def inspect_master_output(data, project, template, source, report):
                 if r.get("part", "word/document.xml") == "word/document.xml"
             ]
             if semantic_removals:
-                output_ns = _xpath_namespaces(source_root, root)
-                removal_leaks = [
-                    {"node_id": removal["node_id"], "location": removal["location"]}
-                    for removal in semantic_removals
-                    for node in root.xpath(removal["location"], namespaces=output_ns)
-                    if "".join(t.text or "" for t in node.findall(".//" + qn("w:t"))).strip()
-                ]
+                removal_leaks = _semantic_instruction_removal_leaks(source_root, root, semantic_removals)
                 check("semantic_instructions_stripped", not removal_leaks,
                       "grounded semantic instruction removal nodes",
                       expected="absent", actual=removal_leaks)

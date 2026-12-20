@@ -322,6 +322,163 @@ def test_semantic_removal_xpath_still_fails_closed_on_malformed_xpath(tmp_path):
     assert inspectable[0]["actual"] == "XPathEvalError"
 
 
+def test_semantic_removal_shifted_index_does_not_false_positive_on_moved_heading(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("摘要", 1)
+    instr = doc.add_paragraph("（示例，请按实际课题改写）这是一段必须删除的摘要说明文字。")
+    instr_text = instr.text
+    doc.add_heading("Abstract", 1)
+    doc.add_paragraph("English abstract body.")
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("第一章正文。")
+    source_path = tmp_path / "shifted_pos.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "p:1",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[2]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    sections = [
+        _project_section(s.key, s.type.value, s.title)
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-shifted-pos", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "shifted_pos_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    # Shift rendered paragraphs so /w:document/w:body/w:p[2] now holds a legitimate heading/text
+    # while the original instruction text is completely absent.
+    with zipfile.ZipFile(io.BytesIO(out_path.read_bytes())) as zf:
+        parts = {name: zf.read(name) for name in zf.namelist()}
+    out_root = etree.fromstring(parts["word/document.xml"])
+    body = out_root.find(qn("w:body"))
+    paragraphs = body.findall(qn("w:p"))
+    assert all("".join(t.text or "" for t in p.findall(".//" + qn("w:t"))).strip() != instr_text for p in paragraphs)
+    # Remove any blank skeleton before Abstract so p[2] explicitly holds shifted content.
+    while len(body.findall(qn("w:p"))) >= 2:
+        second = body.findall(qn("w:p"))[1]
+        if "".join(t.text or "" for t in second.findall(".//" + qn("w:t"))).strip():
+            break
+        body.remove(second)
+    second_text = "".join(t.text or "" for t in body.findall(qn("w:p"))[1].findall(".//" + qn("w:t"))).strip()
+    assert second_text and second_text != instr_text
+    parts["word/document.xml"] = etree.tostring(out_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for name, data in parts.items():
+            dst.writestr(name, data)
+
+    report = {"checks": []}
+    inspect_master_output(buf.getvalue(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "pass", sem_checks[0]
+
+
+def test_semantic_removal_still_fails_when_unstripped_instruction_shifts_index(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("摘要", 1)
+    instr_text = "（示例，请按实际课题改写）这段未删除的模板说明被移位到了更后面的段落。"
+    doc.add_paragraph(instr_text)
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("第一章正文。")
+    source_path = tmp_path / "shifted_leak.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "p:1",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[2]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    sections = [
+        _project_section(s.key, s.type.value, s.title)
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-shifted-leak", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "shifted_leak_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    # Re-insert the instruction paragraph at the END (far from /w:document/w:body/w:p[2]).
+    with zipfile.ZipFile(io.BytesIO(out_path.read_bytes())) as zf:
+        parts = {name: zf.read(name) for name in zf.namelist()}
+    out_root = etree.fromstring(parts["word/document.xml"])
+    body = out_root.find(qn("w:body"))
+    leaked_p = etree.Element(qn("w:p"))
+    r = etree.SubElement(leaked_p, qn("w:r"))
+    t = etree.SubElement(r, qn("w:t"))
+    t.text = instr_text
+    sect_pr = body.find(qn("w:sectPr"))
+    body.insert(body.index(sect_pr), leaked_p) if sect_pr is not None else body.append(leaked_p)
+    parts["word/document.xml"] = etree.tostring(out_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for name, data in parts.items():
+            dst.writestr(name, data)
+
+    report = {"checks": []}
+    inspect_master_output(buf.getvalue(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "fail"
+    assert sem_checks[0]["actual"] == [{"node_id": "p:1", "location": "/w:document/w:body/w:p[2]"}]
+
+
+def test_semantic_removal_fails_closed_when_location_missing_in_source(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("正常正文段落。")
+    source_path = tmp_path / "missing_src.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    sections = [
+        _project_section(s.key, s.type.value, s.title)
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-missing-src", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "missing_src_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "ghost-node",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[999]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    report = {"checks": []}
+    inspect_master_output(out_path.read_bytes(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "fail"
+    assert sem_checks[0]["actual"][0]["reason"] == "missing_in_source"
+
+
 # ---------------------------------------------------------------------------
 # Fix 2: server_layout passes `project` through _read_toc and _source_toc_state
 # ---------------------------------------------------------------------------
