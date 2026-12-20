@@ -365,6 +365,7 @@ def apply_requirement_format_overrides(
             "heading1": "body", "heading2": "body", "heading3": "body",
             "body": "body", "references": "references",
             "acknowledgement": "acknowledgement", "appendix": "appendix",
+            "declaration": "declaration",
             "abstract": "abstract_body", "english_abstract": "english_abstract_body",
             "keywords": "keywords", "english_keywords": "english_keywords",
         }
