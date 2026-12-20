@@ -219,7 +219,7 @@ def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], director
            for font in layout._required_fonts(project, profile, parts)):
         raise ProfileError("服务器排版结果缺少所需字体")
     if toc_active:
-        updated_rows, _ = layout._read_toc(directory / "render/updated.docx", profile, allow_server_style_aliases=True)
+        updated_rows, _ = layout._read_toc(directory / "render/updated.docx", profile, project, allow_server_style_aliases=True)
         if layout._toc_state(updated_rows) != layout._toc_state(rows):
             raise ProfileError("最终文件的目录页码与服务器排版不一致")
         layout._layout_destinations(after["destinations"], rows)
@@ -253,13 +253,13 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
                 run = directory / f"round-{attempt}"
                 layout._office_roundtrip(source, run, named_destinations=True)
                 before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
-                rows, _ = layout._read_toc(run / "updated.docx", profile, allow_server_style_aliases=True)
+                rows, _ = layout._read_toc(run / "updated.docx", profile, project, allow_server_style_aliases=True)
                 with zipfile.ZipFile(run / "updated.docx") as measured:
                     from app.core.extract.xml_utils import load_part
                     styles = load_part(measured, "word/styles.xml")
                 root = etree.fromstring(parts["word/document.xml"])
                 placeholder = root.xpath(".//w:sdtPr/w:tag[@w:val='pg-toc:placeholder']", namespaces=NS)
-                current = None if placeholder else layout._source_toc_state(root, profile)
+                current = None if placeholder else layout._source_toc_state(root, profile, project)
                 before_state = (before["page_count"], before["destinations"])
                 after_state = (after["page_count"], after["destinations"])
                 stable = current == layout._toc_state(rows) and before_state == after_state and previous == after_state

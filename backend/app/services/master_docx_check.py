@@ -32,6 +32,37 @@ from app.services.caption_numbering import (
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 PIC = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+_STANDARD_OOXML_NS = {
+    **NS,
+    "a": A,
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    "v": "urn:schemas-microsoft-com:vml",
+    "wp": WP,
+    "wps": "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "wpg": "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "wpc": "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "w15": "http://schemas.microsoft.com/office/word/2012/wordml",
+    "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "pic": PIC,
+    "o": "urn:schemas-microsoft-com:office:office",
+}
+
+
+def _xpath_namespaces(*roots) -> dict[str, str]:
+    """Merge standard OOXML prefixes with declarations from XML trees.
+
+    Later roots override earlier ones on prefix conflicts; default (None) keys
+    are always dropped because lxml rejects them in xpath(..., namespaces=...).
+    """
+    namespaces = dict(_STANDARD_OOXML_NS)
+    for tree_root in roots:
+        if tree_root is None:
+            continue
+        for element in tree_root.iter():
+            for prefix, uri in element.nsmap.items():
+                if prefix and uri:
+                    namespaces[prefix] = uri
+    return namespaces
 
 
 def _toc_row_parent_matches_profile(paragraph, body, profile):
@@ -339,8 +370,7 @@ def _cover_label_visible(source_root, field, output_content, styles):
     the frozen source to distinguish that case from inline or standalone fields.
     Text boxes are excluded just as they are when the source label is mapped.
     """
-    namespaces = {key: value for element in source_root.iter()
-                  for key, value in element.nsmap.items() if key}
+    namespaces = _xpath_namespaces(source_root)
     targets = source_root.xpath(field["path"], namespaces=namespaces)
     if len(targets) != 1:
         return False
@@ -1108,7 +1138,7 @@ def inspect_master_output(data, project, template, source, report):
                 if r.get("part", "word/document.xml") == "word/document.xml"
             ]
             if semantic_removals:
-                output_ns = {k: v for element in root.iter() for k, v in element.nsmap.items() if k}
+                output_ns = _xpath_namespaces(source_root, root)
                 removal_leaks = [
                     {"node_id": removal["node_id"], "location": removal["location"]}
                     for removal in semantic_removals
