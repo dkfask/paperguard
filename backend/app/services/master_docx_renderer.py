@@ -380,7 +380,56 @@ def _clear_instructional_ppr_red(paragraph):
         properties.remove(run_properties)
 
 
-def _clone_archetype_title_paragraph(sample_node, title, title_properties, numbering_automatic):
+def _style_inherits_active_num_pr(styles_root, style_id: str | None) -> bool:
+    """Return True when the effective w:pStyle chain activates list numbering."""
+    if styles_root is None:
+        return False
+    styles = styles_root.findall(qn("w:style"))
+    if not style_id:
+        default = next(
+            (s for s in styles
+             if s.get(qn("w:type")) == "paragraph"
+             and s.get(qn("w:default"), "").lower() in {"1", "true", "on"}),
+            None,
+        )
+        style_id = default.get(qn("w:styleId")) if default is not None else None
+    if not style_id:
+        return False
+    by_id = {s.get(qn("w:styleId")): s for s in styles if s.get(qn("w:styleId"))}
+    chain = []
+    seen = set()
+    current = style_id
+    while current in by_id and current not in seen:
+        seen.add(current)
+        style = by_id[current]
+        chain.append(style)
+        based_on = style.find(qn("w:basedOn"))
+        current = based_on.get(qn("w:val")) if based_on is not None else None
+    num_id = None
+    for style in reversed(chain):
+        num_pr = style.find(f"{qn('w:pPr')}/{qn('w:numPr')}")
+        if num_pr is None:
+            continue
+        ni = num_pr.find(qn("w:numId"))
+        if ni is not None:
+            num_id = ni.get(qn("w:val"))
+    return bool(num_id and num_id != "0")
+
+
+def _insert_num_pr_in_order(properties, num_pr):
+    """Insert w:numPr at a valid OOXML CT_PPr position."""
+    preceding = {
+        qn("w:pStyle"), qn("w:keepNext"), qn("w:keepLines"),
+        qn("w:pageBreakBefore"), qn("w:framePr"), qn("w:widowControl"),
+    }
+    insert_at = 0
+    for idx, child in enumerate(properties):
+        if child.tag in preceding:
+            insert_at = idx + 1
+    properties.insert(insert_at, num_pr)
+
+
+def _clone_archetype_title_paragraph(sample_node, title, title_properties, numbering_automatic, *, styles_root=None):
     """Clone a frozen archetype heading paragraph for a dynamic body chapter."""
     paragraph = text_paragraph(title, title_properties)
     source_properties = sample_node.find(qn("w:pPr"))
@@ -391,9 +440,28 @@ def _clone_archetype_title_paragraph(sample_node, title, title_properties, numbe
                 properties.remove(node)
             elif node.tag == qn("w:numPr") and not numbering_automatic:
                 properties.remove(node)
+        if not numbering_automatic and styles_root is not None:
+            pstyle = properties.find(qn("w:pStyle"))
+            style_id = pstyle.get(qn("w:val")) if pstyle is not None else None
+            if _style_inherits_active_num_pr(styles_root, style_id):
+                suppress = OxmlElement("w:numPr")
+                num_id = OxmlElement("w:numId")
+                num_id.set(qn("w:val"), "0")
+                suppress.append(num_id)
+                _insert_num_pr_in_order(properties, suppress)
         paragraph.remove(paragraph.find(qn("w:pPr")))
         paragraph.insert(0, properties)
         apply_properties(paragraph, title_properties)
+    elif not numbering_automatic and _style_inherits_active_num_pr(styles_root, None):
+        properties = paragraph.find(qn("w:pPr"))
+        if properties is None:
+            properties = OxmlElement("w:pPr")
+            paragraph.insert(0, properties)
+        suppress = OxmlElement("w:numPr")
+        num_id = OxmlElement("w:numId")
+        num_id.set(qn("w:val"), "0")
+        suppress.append(num_id)
+        _insert_num_pr_in_order(properties, suppress)
     return paragraph
 
 
@@ -448,7 +516,9 @@ def _place_dynamic_body_headings(body, profile, headings, *, pre_toc_body=None, 
     subsequent dynamic H1 headings). Heterogeneous internal section breaks
     always fail closed.
     """
-    from app.services.source_template_profile import analyze_body_span_sections
+    from app.services.source_template_profile import analyze_body_span_sections, has_literal_heading_prefix
+
+    styles_root = load_part(source_archive, "word/styles.xml") if source_archive is not None else None
 
     pre_body = list(body) if pre_toc_body is None else pre_toc_body
     fixed_headings = profile["headings"]
@@ -531,11 +601,22 @@ def _place_dynamic_body_headings(body, profile, headings, *, pre_toc_body=None, 
     seen_h1 = False
     for offset, heading in enumerate(dynamic):
         archetype = archetypes[heading["kind"]]
-        sample_heading = next(h for h in fixed_headings if h["key"] == archetype["sample_key"])
+        sample_key = heading.get("numbering_source_key") or archetype["sample_key"]
+        sample_heading = next(
+            (h for h in fixed_headings if h["key"] == sample_key),
+            next(h for h in fixed_headings if h["key"] == archetype["sample_key"]),
+        )
         sample_node = pre_body[sample_heading["index"]]
-        numbering_automatic = bool((archetype.get("numbering") or {}).get("automatic"))
+        heading_numbering = heading.get("numbering")
+        numbering_automatic = bool(
+            (heading_numbering if heading_numbering is not None else archetype.get("numbering") or {}).get("automatic")
+        )
+        if has_literal_heading_prefix(heading["title"]):
+            numbering_automatic = False
         paragraph = _clone_archetype_title_paragraph(
-            sample_node, heading["title"], heading["title_properties"], numbering_automatic)
+            sample_node, heading["title"], heading["title_properties"], numbering_automatic,
+            styles_root=styles_root,
+        )
         if collapse_meta is not None and heading["kind"] == "heading1":
             if seen_h1:
                 _set_page_break_before(paragraph)
@@ -582,6 +663,8 @@ def _apply_semantic_cover_slots(root, ns, profile, meta):
             continue
         node = matches[0]
         if slot["fill_mode"] == "cell_replace" and node.tag == qn("w:tc"):
+            if node.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]", namespaces=ns):
+                continue
             paragraphs = node.findall(qn("w:p"))
             if not paragraphs:
                 continue
@@ -589,6 +672,8 @@ def _apply_semantic_cover_slots(root, ns, profile, meta):
             for extra in paragraphs[1:]:
                 node.remove(extra)
         elif node.tag == qn("w:p"):
+            if node.xpath(".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-field:')]", namespaces=ns):
+                continue
             paragraph = node
         else:
             continue

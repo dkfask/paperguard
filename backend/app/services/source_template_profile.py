@@ -907,6 +907,23 @@ def analyze_body_span_sections(
     }
 
 
+_LITERAL_HEADING_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"第\s*[一二三四五六七八九十百千零〇0-9]+\s*[章节篇部]"
+    r"|\d+(?:\.\d+)+(?:\s+|(?=[^\d.\s]))"
+    r"|\d+[、.．](?:\s+|(?=[^\d.\s]))"
+    r"|[一二三四五六七八九十百千]+[、.．](?:\s*|(?=[^\s]))"
+    r"|[（(][一二三四五六七八九十百千0-9]+[）)]"
+    r"|[A-Za-z](?:\.\d+)+(?:\s+|(?=[^\d.\s]))"
+    r")"
+)
+
+
+def has_literal_heading_prefix(title: str) -> bool:
+    """Return True when a heading title already starts with an explicit numbering prefix."""
+    return bool(_LITERAL_HEADING_PREFIX_RE.match(title or ""))
+
+
 def _majority_value(values):
     values = list(values)
     if not values:
@@ -937,16 +954,32 @@ def _compile_chapter_policy(
         if not entries:
             continue
         numbered = [e for e in entries if e["index"] in automatic_headings]
+        unnumbered = [e for e in entries if e["index"] not in automatic_headings]
+        mixed = bool(numbered and unnumbered)
+        majority_automatic = bool(numbered) and len(numbered) > len(unnumbered)
+        auto_num_id = _majority_value(automatic_headings[e["index"]][1] for e in numbered) if numbered else None
+        if majority_automatic:
+            sample_entry = numbered[0]
+        elif unnumbered:
+            sample_entry = unnumbered[0]
+        else:
+            sample_entry = entries[0]
+        numbering_meta: dict[str, Any] = {
+            "automatic": majority_automatic,
+            "num_id": auto_num_id if majority_automatic else None,
+        }
+        if mixed:
+            numbering_meta["mixed"] = True
+            numbering_meta["auto_num_id"] = auto_num_id
+            numbering_meta["automatic_keys"] = [e["key"] for e in numbered]
+            numbering_meta["literal_keys"] = [e["key"] for e in unnumbered]
         archetypes[kind] = {
-            "sample_key": entries[0]["key"],
+            "sample_key": sample_entry["key"],
             "title_style_id": _majority_value(e["title_style_id"] for e in entries),
             "properties": _majority_value(e["properties"] for e in entries),
             "title_properties": _majority_value(e["title_properties"] for e in entries),
             "separator_properties": _majority_value(e["separator_properties"] for e in entries),
-            "numbering": {
-                "automatic": bool(numbered),
-                "num_id": _majority_value(automatic_headings[e["index"]][1] for e in numbered) if numbered else None,
-            },
+            "numbering": numbering_meta,
         }
     has_body_archetypes = "heading1" in archetypes
     if request.chapter_policy_mode == "fixed" or not has_body_archetypes:
@@ -1022,6 +1055,8 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
     from app.services.source_template_safety import audit_source_package
     raw_source = source_path.read_bytes()
     audit_source_package(raw_source)
+    semantic_ir: TemplateSemanticIR | None = None
+    semantic_bundle = None
     semantic_cover_slots: list[dict] = []
     semantic_instruction_removals: list[dict] = []
     semantic_digit_rule: dict | None = None
@@ -1036,7 +1071,6 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
         semantic_errors = validate_ir_grounding(semantic_ir, semantic_bundle)
         if semantic_errors:
             raise ProfileError("语义编译结果接地校验失败: " + "; ".join(semantic_errors[:5]))
-        semantic_cover_slots = resolve_semantic_cover_slots(semantic_ir, semantic_bundle)
         semantic_instruction_removals = resolve_semantic_instruction_removals(semantic_ir, semantic_bundle)
         semantic_digit_rule = semantic_ir.object_policies.digit_latin_font_rule.model_dump(mode="json")
         semantic_caption_policy = semantic_ir.object_policies.caption_policy.model_dump(mode="json")
@@ -1365,6 +1399,13 @@ def compile_profile(template: PaperTemplate, source_path: Path, request: Confirm
                     properties[rule.property] = value
                     applied_rule_ids.add(rule_id)
         fields.append({"key": field.key, "path": path, "prefix": prefix, "properties": properties})
+    if semantic_ir is not None and semantic_bundle is not None:
+        semantic_cover_slots = resolve_semantic_cover_slots(
+            semantic_ir,
+            semantic_bundle,
+            excluded_field_keys={f["key"] for f in fields},
+            excluded_locations={f["path"] for f in fields},
+        )
     removals = []
     if request.remove_template_instructions:
         for n in spec.nodes:
@@ -1838,6 +1879,7 @@ def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool
         raise ProfileError("固定的前置/后置章节与母版不一致，无法确定动态章节边界")
 
     archetypes = policy.get("archetypes", {})
+    heading_by_key = {h["key"]: h for h in headings if h["kind"] in _BODY_HEADING_KINDS}
     dynamic = []
     for section in project_sections:
         kind = kind_of(section)
@@ -1846,8 +1888,33 @@ def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool
         archetype = archetypes.get(kind)
         if archetype is None:
             raise ProfileError(f"母版缺少 {kind} 级标题样式，无法套用：{section.title}")
-        sample = next((h for h in headings if h["key"] == archetype.get("sample_key")), None)
-        dynamic.append({
+        archetype_numbering = archetype.get("numbering") or {}
+        auto_keys = set(archetype_numbering.get("automatic_keys") or [])
+        literal_keys = set(archetype_numbering.get("literal_keys") or [])
+        existing = heading_by_key.get(section.key)
+        existing_matches_kind = existing is not None and existing["kind"] == kind
+        has_literal = has_literal_heading_prefix(section.title)
+        numbering_source_key = None
+        if has_literal:
+            heading_numbering = {"automatic": False, "num_id": None}
+        elif existing_matches_kind and section.key in auto_keys:
+            heading_numbering = {
+                "automatic": True,
+                "num_id": archetype_numbering.get("auto_num_id") or archetype_numbering.get("num_id"),
+            }
+            numbering_source_key = section.key
+        elif existing_matches_kind and section.key in literal_keys:
+            heading_numbering = {"automatic": False, "num_id": None}
+        else:
+            heading_numbering = {
+                "automatic": bool(archetype_numbering.get("automatic")),
+                "num_id": archetype_numbering.get("num_id"),
+            }
+        sample_key = numbering_source_key or archetype.get("sample_key")
+        sample = next((h for h in headings if h["key"] == sample_key), None)
+        if sample is None:
+            sample = next((h for h in headings if h["key"] == archetype.get("sample_key")), None)
+        entry = {
             "key": section.key, "kind": kind, "title": section.title, "inline": False,
             "display_label": section.title,
             "properties": archetype["properties"], "title_properties": archetype["title_properties"],
@@ -1856,6 +1923,9 @@ def resolve_effective_headings(profile: dict, project) -> tuple[list[dict], bool
             "title_style_source_node_id": "", "separator": "：",
             "bookmark_name": "PGH" + hashlib.sha256(section.key.encode()).hexdigest()[:16],
             "page_box_cm": sample.get("page_box_cm") if sample else None,
-            "index": None, "archetype_kind": kind, "numbering": archetype.get("numbering", {}),
-        })
+            "index": None, "archetype_kind": kind, "numbering": heading_numbering,
+        }
+        if numbering_source_key is not None:
+            entry["numbering_source_key"] = numbering_source_key
+        dynamic.append(entry)
     return front + dynamic + back, True

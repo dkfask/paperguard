@@ -245,31 +245,37 @@ def validate_ir_grounding(ir: TemplateSemanticIR, bundle: TemplateFactBundle) ->
 
 
 _LABEL_CLEAN_RE = re.compile(r"[\s：:]+$")
+_LABEL_COMPACT_RE = re.compile(r"[\s：:]+")
 _FIELD_KEY_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
 _COMMON_FIELD_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("学校", "校名"), "school"),
-    (("题目", "论文题目"), "title"),
-    (("姓名", "作者"), "author"),
-    (("学号",), "student_id"),
+    (("学校名称", "学校", "校名"), "school"),
+    (("论文题目", "题目"), "title"),
+    (("学生姓名", "姓名", "作者"), "author"),
+    (("学生学号", "学号"), "student_id"),
+    (("系别", "系部"), "department"),
     (("学院",), "college"),
     (("专业",), "major"),
     (("班级",), "class_name"),
-    (("导师", "指导教师"), "advisor"),
-    (("日期", "时间"), "date"),
+    (("指导教师", "指导老师", "导师"), "advisor"),
+    (("提交日期", "日期", "时间"), "date"),
 )
 
 
 def _slugify_field_key(label: str) -> str:
     """Deterministic ``field_key``: a known alias when recognized, else a stable hash.
 
+    Normalizes internal/surrounding whitespace and colons before matching so
+    expanded cover labels such as ``"班    级："`` map cleanly to ``class_name``.
     Unlike the old 10-alias cover importer, an unrecognized label (e.g. a
-    newly-added "二级学院"/"密级" field) still produces a valid,
-    schema-matching key instead of being dropped.
+    newly-added "密级" field) still produces a valid, schema-matching key
+    instead of being dropped.
     """
+    compact = _LABEL_COMPACT_RE.sub("", label or "")
     for keywords, key in _COMMON_FIELD_ALIASES:
-        if any(keyword in label for keyword in keywords):
+        if any(keyword in compact for keyword in keywords):
             return key
-    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:10]
+    basis = compact or (label or "").strip()
+    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:10]
     return f"field_{digest}"
 
 
