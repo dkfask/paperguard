@@ -31,6 +31,7 @@ from app.core.extract.para_samples import (
     style_id_to_name,
 )
 from app.core.extract.run_props import run_props
+from app.core.extract.specification import is_declaration_heading
 from app.core.extract.xml_utils import load_part, parse_xml, qn
 from app.models.template import (
     DEFAULT_STYLES,
@@ -105,6 +106,7 @@ def _is_structural_heading_text(text: str) -> bool:
     compact = _compact(text)
     return bool(
         _norm(compact) in _SPECIAL_TITLES
+        or is_declaration_heading(text)
         or _HEADING_TEXT_RE.match(compact)
         or _is_ordinal_heading(compact)
         or _NUMERIC_HEADING_RE.match(compact)
@@ -177,9 +179,11 @@ def import_template_styles(docx_path: str | Path) -> dict:
         if _is_instruction_run(sample.run):
             continue
         style_key = _style_key(sample.style_id, id_to_name)
-        # 跟踪章节上下文: 参考文献/致谢/附录的正文段落归到对应样式, 而不是 body
+        # 跟踪章节上下文: 参考文献/致谢/附录/声明的正文段落归到对应样式, 而不是 body
         special = _SPECIAL_TITLES.get(_norm(_compact(sample.text)))
-        if special in ("references", "acknowledgement", "appendix"):
+        if special is None and is_declaration_heading(sample.text):
+            special = "declaration"
+        if special in ("references", "acknowledgement", "appendix", "declaration"):
             tail_section = special
         elif special in ("abstract", "english_abstract", "toc"):
             tail_section = ""
@@ -920,6 +924,8 @@ def extract_section_tree(docx_path: str | Path) -> list[dict]:
             items.append(("special-acknowledgement", text))
         elif compact == "附录":
             items.append(("special-appendix", text))
+        elif is_declaration_heading(text):
+            items.append(("special-declaration", text))
         elif _is_ordinal_heading(text) or re.match(
             r"^第\s*[0-9一二三四五六七八九十百]+\s*[章节]", text, re.I
         ) or (re.match(r"^\d+(?:\.\d+){1,2}\s*\S", text)
@@ -960,9 +966,17 @@ def extract_section_tree(docx_path: str | Path) -> list[dict]:
                 "special-references": ("references", True),
                 "special-acknowledgement": ("acknowledgement", False),
                 "special-appendix": ("appendix", False),
+                "special-declaration": ("declaration", False),
             }[style_id]
+            base_key = special_type[0]
+            key = base_key
+            if base_key == "declaration" and any(r["key"] == base_key for r in roots):
+                suffix = 2
+                while any(r["key"] == f"{base_key}_{suffix}" for r in roots):
+                    suffix += 1
+                key = f"{base_key}_{suffix}"
             roots.append({
-                "key": special_type[0],
+                "key": key,
                 "type": special_type[0],
                 "title": text,
                 "required": special_type[1],

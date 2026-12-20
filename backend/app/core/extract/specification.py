@@ -44,7 +44,9 @@ ROLE_LABELS = {"body": "正文", "heading1": "一级标题", "heading2": "二级
                "table_text": "表格文字", "table": "表格", "image": "图片", "section": "页面与分节",
                "figure_caption": "图题", "table_caption": "表题", "references": "参考文献正文",
                "references_title": "参考文献标题", "acknowledgement": "致谢正文", "acknowledgement_title": "致谢标题",
-               "appendix": "附录正文", "appendix_title": "附录标题", "header": "页眉", "footer": "页脚",
+               "appendix": "附录正文", "appendix_title": "附录标题",
+               "declaration": "声明/承诺书正文", "declaration_title": "声明/承诺书标题",
+               "header": "页眉", "footer": "页脚",
                "instruction": "模板说明", "unknown": "待确认内容"}
 PROPERTY_LABELS = {"font.eastAsia": "中文字体", "font.ascii": "西文字体", "font.hAnsi": "西文扩展字体",
                    "font.cs": "复杂文字字体", "font.size": "字号", "font.bold": "加粗", "font.italic": "斜体",
@@ -152,6 +154,20 @@ def _instruction(text: str) -> bool:
     return bool(format_instruction or writing_hint or reference_hint)
 
 
+_DECLARATION_HEADING_RE = re.compile(
+    r"^(?:(?:学位论文|本科毕业设计\(论文\)|本科毕业论文\(设计\)|毕业设计\(论文\)|毕业论文\(设计\)))?"
+    r"(?:原创承诺书|原创性声明|独创性声明|诚信声明|学术诚信声明|学术规范承诺书|版权使用授权书|版权授权书)"
+    r"(?:[及和与](?:学位论文)?(?:版权使用授权书|版权授权书|原创承诺书|原创性声明|独创性声明))?$"
+)
+
+
+def is_declaration_heading(text: str) -> bool:
+    """Return True when a heading text is a fixed declaration/pledge/authorization page title."""
+    normalized = re.sub(r"\s+", "", text or "").lower()
+    normalized = normalized.replace("（", "(").replace("）", ")").rstrip(":：。．.")
+    return bool(normalized and _DECLARATION_HEADING_RE.fullmatch(normalized))
+
+
 def _role(text: str, style_name: str, heading: int, current: str) -> tuple[str, str]:
     compact = re.sub(r"\s+", "", text).lower()
     if re.match(r"^(?:toc|目录)\s*\d", style_name, re.I):
@@ -162,6 +178,8 @@ def _role(text: str, style_name: str, heading: int, current: str) -> tuple[str, 
     if compact in titles:
         role = titles[compact]
         return (f"{role}_title" if role != "toc" else "toc"), role
+    if is_declaration_heading(text):
+        return "declaration_title", "declaration"
     if re.match(r"^关键词[：:]", text.strip()):
         return "keywords", current
     if re.match(r"^key\s*words?\s*[:：]", text.strip(), re.I):
@@ -174,7 +192,7 @@ def _role(text: str, style_name: str, heading: int, current: str) -> tuple[str, 
         return "figure_caption", current
     if re.match(r"^\s*表\s*\d+(?:[.．\-]\d+)*\s+\S", text):
         return "table_caption", current
-    if current in {"abstract", "english_abstract", "references", "acknowledgement", "appendix"}:
+    if current in {"abstract", "english_abstract", "references", "acknowledgement", "appendix", "declaration"}:
         return current, current
     return "body", current
 

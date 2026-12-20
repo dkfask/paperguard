@@ -230,6 +230,9 @@ class _HeadingNumbering:
 
 
 def _special_section_type(text: str) -> str | None:
+    from app.core.extract.specification import is_declaration_heading
+    if is_declaration_heading(text):
+        return "declaration"
     normalized = "".join(str(text).split()).lower()
     if "参考文献" in normalized or "references" == normalized or "bibliography" in normalized:
         return "references"

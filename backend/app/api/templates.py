@@ -65,7 +65,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse", spec_text: str | None = None) -> dict:
+def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, source: str = "template_parse", spec_text: str | None = None, parsed_cover_labels: list[str] | None = None) -> dict:
     """Best-effort semantic compile: never raises, never blocks template parsing."""
     from app.services.template_fact_bundle import build_template_fact_bundle
     from app.services.template_llm_compiler import compile_template_ir
@@ -91,7 +91,9 @@ def _run_semantic_compile(docx_bytes: bytes, store: Store, manager: dict, *, sou
     ir = result.ir
     spec_vs_master_conflicts: list = []
     if spec_text:
-        deterministic_conflicts = detect_spec_vs_master_conflicts(bundle, ir, spec_text)
+        deterministic_conflicts = detect_spec_vs_master_conflicts(
+            bundle, ir, spec_text, parsed_cover_labels=parsed_cover_labels,
+        )
         merged_conflicts = merge_teacher_conflicts(list(ir.conflicts_for_teacher), deterministic_conflicts)
         ir = ir.model_copy(update={"conflicts_for_teacher": merged_conflicts})
         spec_vs_master_conflicts = merged_conflicts
@@ -457,7 +459,11 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
             scan_status="validated",
         )
         definition = candidate.definition.model_copy(update={"source_docx": source_docx})
-        semantic_result = _run_semantic_compile(stored_data, store, manager, spec_text=spec_text)
+        parsed_cover_labels = [f.label for f in definition.fields if f.location == "metadata"]
+        semantic_result = _run_semantic_compile(
+            stored_data, store, manager, spec_text=spec_text,
+            parsed_cover_labels=parsed_cover_labels,
+        )
         # spec_source is always recorded (None when no spec_file was uploaded) so the
         # frontend and the signed profile can both tell dual-source imports apart.
         definition = definition.model_copy(update={"extensions": {

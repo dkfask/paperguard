@@ -1238,7 +1238,12 @@ def inspect_master_output(data, project, template, source, report):
                 align = footer.findall(".//" + qn("w:jc")) if footer is not None else []
                 sects = sections(root)
                 start = page_policy.get("body_section_start", -1)
-                refs_ok = 0 <= start < len(sects) == page_policy.get("section_count") and all(
+                collapsed_count = (
+                    int((profile.get("chapter_policy") or {}).get("collapsed_section_count", 0))
+                    if structure_edited and (profile.get("chapter_policy") or {}).get("body_section_break_mode") == "collapsed_homogeneous"
+                    else 0
+                )
+                refs_ok = 0 <= start < len(sects) == page_policy.get("section_count") - collapsed_count and all(
                     len(refs := [ref for ref in sec.findall(qn("w:footerReference"))
                                  if ref.get(qn("w:type")) == "default"]) == 1
                     and refs[0].get(qn("r:id")) == REL_ID for sec in sects[start:])
@@ -1393,7 +1398,8 @@ def inspect_master_output(data, project, template, source, report):
                 from app.services.source_template_profile import freeze_protected_structure
                 expected_static_sha256 = freeze_protected_structure(
                     source_root, copy.deepcopy(profile),
-                    effective_headings=effective_headings, structure_edited=True)
+                    effective_headings=effective_headings, structure_edited=True,
+                    source_archive=original)
             else:
                 expected_static_sha256 = profile["protected_document_sha256"]
             check("fixed_body_and_sections",digest(structural(actual_static))==expected_static_sha256,"cover, fixed text, section breaks, heading order")

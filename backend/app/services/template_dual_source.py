@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import HTTPException, UploadFile
 
@@ -27,7 +27,12 @@ from app.services.template_llm_compiler import TeacherConflictIR, TemplateSemant
 from app.services.upload_security import IMPORT_MAX_BYTES, read_limited
 
 _COVER_FIELD_KEYWORDS = ("院系", "系别", "专业方向", "密级", "英文题目", "指导教师")
-_KNOWN_FONT_NAMES = ("Times New Roman", "Arial", "宋体", "黑体", "仿宋", "楷体")
+_COVER_ANCHOR_RE = re.compile(r"封面|扉页|封皮|cover", re.I)
+_LABEL_CLEAN_RE = re.compile(r"[\s：:]+")
+_KNOWN_FONT_NAMES = (
+    "Times New Roman", "Courier New", "Calibri", "Arial",
+    "微软雅黑", "等线", "宋体", "黑体", "仿宋", "楷体",
+)
 _WORD_COUNT_RE = re.compile(r"(?:正文|论文|全文)[^。\n]{0,12}(?:不少于|不低于|至少)\s*([\d,，]{3,8})\s*字")
 _REFERENCE_COUNT_RE = re.compile(r"参考文献[^。\n]{0,12}(?:不少于|不低于|至少)\s*(\d{1,4})\s*篇")
 _ABSTRACT_LENGTH_RE = re.compile(r"摘要[^。\n]{0,20}(\d{2,4})\s*[-~到至]\s*(\d{2,4})\s*字")
@@ -86,10 +91,79 @@ def _spec_font_name(spec_text: str) -> str:
     return ""
 
 
+def _compact(text: str) -> str:
+    return "".join((text or "").split())
+
+
+def _cover_spec_snippets(spec_text: str) -> list[str]:
+    """Extract cover-scoped sentences/lines so body prose is not misread as cover requirements."""
+    # Group lines split inside the same Chinese enumeration sentence (e.g. ending in '、' or '，').
+    raw_lines = [line.strip() for line in spec_text.splitlines()]
+    merged_blocks: list[str] = []
+    buffer = ""
+    for line in raw_lines:
+        if not line:
+            if buffer and not buffer.endswith(("。", "；", ";")):
+                continue
+            if buffer:
+                merged_blocks.append(buffer)
+                buffer = ""
+            continue
+        if buffer:
+            buffer = f"{buffer}{line}" if buffer.endswith(("、", "，", ",", "：", ":")) else f"{buffer} {line}"
+        else:
+            buffer = line
+        if line.endswith(("。", "；", ";")):
+            merged_blocks.append(buffer)
+            buffer = ""
+    if buffer:
+        merged_blocks.append(buffer)
+
+    snippets: list[str] = []
+    for block in merged_blocks:
+        for sentence in re.split(r"(?<=[。；;])", block):
+            cleaned = sentence.strip()
+            if cleaned and _COVER_ANCHOR_RE.search(cleaned):
+                snippets.append(cleaned)
+    return snippets
+
+
+def _bundle_cover_labels(bundle: TemplateFactBundle) -> list[str]:
+    """Extract cover table labels from bundle nodes, including pre-filled value cells."""
+    labels: list[str] = []
+    index = bundle.node_index
+    for node in bundle.nodes:
+        if node.kind != "table_cell" or not node.before_first_heading:
+            continue
+        if node.table_index is None or node.row_index is None or node.col_index is None or node.col_index == 0:
+            continue
+        left = index.get(f"tbl:{node.table_index}:r{node.row_index}:c{node.col_index - 1}")
+        if left is None:
+            continue
+        # Only treat left cell as a label if it contains label-like text (ends with colon or short label).
+        raw_left = left.text.strip()
+        if not raw_left:
+            continue
+        # Strip embedded short instructions like '标签黑体、内容宋体。' before taking the label.
+        cleaned_left = re.sub(r"[^：:\n]{0,20}黑体[^。\n]{0,20}。", "", raw_left)
+        cleaned_left = cleaned_left.replace("\n", " ").strip()
+        # Look for the trailing label segment ending in colon, or the compact label text when short.
+        colon_match = re.search(r"([^\s：:]{1,20}(?:\s+[^\s：:]{1,10})*)\s*[：:]\s*$", cleaned_left)
+        if colon_match:
+            label = _LABEL_CLEAN_RE.sub("", colon_match.group(1))
+        else:
+            label = _LABEL_CLEAN_RE.sub("", cleaned_left)
+        if 1 <= len(label) <= 20:
+            labels.append(label)
+    return labels
+
+
 def detect_spec_vs_master_conflicts(
     bundle: TemplateFactBundle,
     ir: TemplateSemanticIR,
     spec_text: str | None,
+    *,
+    parsed_cover_labels: Iterable[str] | None = None,
 ) -> list[TeacherConflictIR]:
     """Deterministically compare explicit spec requirements against the master.
 
@@ -100,10 +174,31 @@ def detect_spec_vs_master_conflicts(
     if not spec_text:
         return conflicts
 
-    cover_labels = [slot.label for slot in ir.cover_slots]
+    raw_labels: list[str] = [slot.label for slot in ir.cover_slots]
+    if parsed_cover_labels:
+        raw_labels.extend(parsed_cover_labels)
+    raw_labels.extend(_bundle_cover_labels(bundle))
+    seen_compact: set[str] = set()
+    cover_labels: list[str] = []
+    compact_labels: list[str] = []
+    for raw in raw_labels:
+        compact = _compact(raw).rstrip("：:")
+        if not compact or compact in seen_compact:
+            continue
+        seen_compact.add(compact)
+        cover_labels.append(compact)
+        compact_labels.append(compact)
+
+    cover_snippets = _cover_spec_snippets(spec_text)
     for field in _COVER_FIELD_KEYWORDS:
-        evidence = _find_evidence(spec_text, field)
-        if not evidence or any(field in label for label in cover_labels):
+        evidence = ""
+        for snippet in cover_snippets:
+            found = _find_evidence(snippet, field)
+            if found:
+                evidence = found
+                break
+        compact_field = _compact(field)
+        if not evidence or any(compact_field in label for label in compact_labels):
             continue
         conflicts.append(TeacherConflictIR(
             code=f"cover_field_missing:{field}",

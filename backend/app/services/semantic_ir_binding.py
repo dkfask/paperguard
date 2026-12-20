@@ -34,14 +34,26 @@ def resolve_semantic_cover_slots(ir: TemplateSemanticIR, bundle: TemplateFactBun
     return slots
 
 
-def resolve_semantic_instruction_removals(ir: TemplateSemanticIR, bundle: TemplateFactBundle) -> list[dict[str, Any]]:
-    """Turn grounded ``ir.instruction_removals`` into deterministic strip bindings."""
+def resolve_semantic_instruction_removals(
+    ir: TemplateSemanticIR,
+    bundle: TemplateFactBundle,
+    *,
+    excluded_locations: set[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Turn grounded ``ir.instruction_removals`` into deterministic strip bindings.
+
+    Callers may pass ``excluded_locations`` (``(part, location)`` pairs already
+    managed by heading-instruction stripping) to prevent double-removal collisions.
+    """
     index = bundle.node_index
+    excluded = excluded_locations or set()
     removals: list[dict[str, Any]] = []
     for removal in ir.instruction_removals:
         node = index.get(removal.node_id)
         if node is None:
             continue  # pragma: no cover - grounding already checked by the caller
+        if (node.part, node.location) in excluded:
+            continue
         removals.append({
             "node_id": removal.node_id, "part": node.part, "location": node.location,
             "kind": removal.kind, "reason": removal.reason,

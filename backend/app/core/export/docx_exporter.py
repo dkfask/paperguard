@@ -82,7 +82,7 @@ _FRONT_TYPES = {
 _BODY_TYPES = {
     SectionType.HEADING1, SectionType.HEADING2, SectionType.HEADING3,
     SectionType.BODY, SectionType.REFERENCES,
-    SectionType.ACKNOWLEDGEMENT, SectionType.APPENDIX,
+    SectionType.ACKNOWLEDGEMENT, SectionType.APPENDIX, SectionType.DECLARATION,
 }
 
 
@@ -1041,7 +1041,7 @@ def export_project_to_docx(project: WritingProject, template: PaperTemplate, out
             # 参考文献/致谢等章节标题也作为一级标题, 进入目录
             word_style = "Heading 1" if section_type in (
                 SectionType.REFERENCES, SectionType.ACKNOWLEDGEMENT,
-                SectionType.APPENDIX) else None
+                SectionType.APPENDIX, SectionType.DECLARATION) else None
             if section_type is SectionType.REFERENCES:
                 numbering.next_chapter()
             # 这类章节的 style 是正文条目样式, 标题需借一级标题样式呈现
