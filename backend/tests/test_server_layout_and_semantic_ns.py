@@ -479,6 +479,118 @@ def test_semantic_removal_fails_closed_when_location_missing_in_source(tmp_path)
     assert sem_checks[0]["actual"][0]["reason"] == "missing_in_source"
 
 
+def test_semantic_removal_detects_partial_strip_leak(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("填写说明：A；填写说明：B")
+    source_path = tmp_path / "partial_strip.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "p:1",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[2]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    sections = [
+        _project_section(s.key, s.type.value, s.title, text="填写说明：A")
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-partial-strip", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "partial_strip_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    report = {"checks": []}
+    inspect_master_output(out_path.read_bytes(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "fail"
+    assert sem_checks[0]["actual"] == [{"node_id": "p:1", "location": "/w:document/w:body/w:p[2]"}]
+
+
+def test_semantic_removal_detects_partial_modified_or_embedded_leak(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("填写说明：A；填写说明：B")
+    source_path = tmp_path / "partial_embed.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "p:1",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[2]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    sections = [
+        _project_section(s.key, s.type.value, s.title, text="已修改前缀 填写说明：A 后缀")
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-partial-embed", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "partial_embed_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    report = {"checks": []}
+    inspect_master_output(out_path.read_bytes(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "fail"
+    assert sem_checks[0]["actual"] == [{"node_id": "p:1", "location": "/w:document/w:body/w:p[2]"}]
+
+
+def test_semantic_removal_allows_legitimate_surviving_duplicate_segment(tmp_path):
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(12)
+    doc.add_heading("第1章 绪论", 1)
+    doc.add_paragraph("填写说明：A；填写说明：B")
+    # Unremoved duplicate paragraph sharing "填写说明：A" (source=2, removed=1 -> allowed=1).
+    doc.add_paragraph("填写说明：A")
+    source_path = tmp_path / "dup_segment.docx"
+    doc.save(source_path)
+
+    published = _compile_template(source_path)
+    profile = copy.deepcopy(published.source_execution)
+    profile["semantic_instruction_removals"] = [
+        {
+            "node_id": "p:1",
+            "part": "word/document.xml",
+            "location": "/w:document/w:body/w:p[2]",
+            "kind": "example_body",
+        },
+    ]
+    published.source_execution = sign_profile(profile)
+
+    sections = [
+        _project_section(s.key, s.type.value, s.title, text="填写说明：A")
+        for s in flatten(published.sections)
+        if s.type.value != "toc"
+    ]
+    project = WritingProject(id="proj-dup-seg", template_id=published.id, meta={}, sections=sections)
+    out_path = tmp_path / "dup_segment_out.docx"
+    render_master_docx(project, published, str(out_path), source_path=str(source_path))
+
+    report = {"checks": []}
+    inspect_master_output(out_path.read_bytes(), project, published, source_path.read_bytes(), report)
+    sem_checks = [c for c in report["checks"] if c["rule"] == "master.semantic_instructions_stripped"]
+    assert len(sem_checks) == 1
+    assert sem_checks[0]["status"] == "pass", sem_checks[0]
+
+
 # ---------------------------------------------------------------------------
 # Fix 2: server_layout passes `project` through _read_toc and _source_toc_state
 # ---------------------------------------------------------------------------

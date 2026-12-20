@@ -67,6 +67,8 @@ def _xpath_namespaces(*roots) -> dict[str, str]:
 
 _FLOATING_SEMANTIC_LOCAL_NAMES = {"AlternateContent", "drawing", "pict", "txbxContent", "textbox", "wsp"}
 _IGNORED_SIGNATURE_ATTR_LOCAL_NAMES = {"id", "paraId", "textId", "rsidR", "rsidP", "rsidRDefault", "rsidRPr"}
+_SEMANTIC_SEGMENT_SPLIT_RE = re.compile(r"[\r\n；;。！!？?]+")
+_MIN_SEMANTIC_SEGMENT_CHARS = 4
 
 
 def _normalize_semantic_text(text: str) -> str:
@@ -75,6 +77,30 @@ def _normalize_semantic_text(text: str) -> str:
 
 def _semantic_node_text(element) -> str:
     return _normalize_semantic_text("".join(t.text or "" for t in element.findall(".//" + qn("w:t"))))
+
+
+def _semantic_node_segments(element, full_text: str) -> set[str]:
+    """Extract distinctive normalized segments for count-balanced partial-leak checks."""
+    br_tags = {qn("w:br"), qn("w:cr")}
+    t_tag = qn("w:t")
+    lines: list[str] = []
+    buf: list[str] = []
+    for node in element.iter():
+        if node.tag in br_tags:
+            if buf:
+                lines.append("".join(buf))
+                buf = []
+        elif node.tag == t_tag and node.text:
+            buf.append(node.text)
+    if buf:
+        lines.append("".join(buf))
+    segments: set[str] = {full_text} if full_text else set()
+    for line in lines:
+        for piece in _SEMANTIC_SEGMENT_SPLIT_RE.split(line):
+            normalized = _normalize_semantic_text(piece)
+            if len(re.sub(r"\s+", "", normalized)) >= _MIN_SEMANTIC_SEGMENT_CHARS:
+                segments.add(normalized)
+    return segments
 
 
 def _is_floating_semantic_node(element) -> bool:
@@ -100,9 +126,13 @@ def _semantic_instruction_removal_leaks(source_root, output_root, semantic_remov
 
     Positional source XPaths cannot be evaluated against a shifted output tree,
     so each grounded removal is fingerprinted from ``source_root`` and verified
-    by count across ``output_root`` (same tag + normalized text, or structural
-    signature for empty floating containers). Fail-closed if a location fails
-    to parse/evaluate or is missing from ``source_root``.
+    by count across ``output_root`` using both:
+    - exact full-node fingerprint (same tag + normalized text, or structural
+      signature for empty floating containers), and
+    - count-balanced distinctive segment substring matching (same tag), so
+      partially stripped or partially edited/embedded leaks are still caught
+      without flagging legitimate surviving duplicates from ``source_root``.
+    Fail-closed if a location fails to parse/evaluate or is missing from ``source_root``.
     """
     source_ns = _xpath_namespaces(source_root)
     leaks: list[dict] = []
@@ -110,6 +140,10 @@ def _semantic_instruction_removal_leaks(source_root, output_root, semantic_remov
     seen_source_nodes: set[int] = set()
     removed_counts: Counter = Counter()
     key_removals: dict[tuple, list[dict]] = defaultdict(list)
+    removed_seg_counts: Counter = Counter()
+    seg_removals: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    seen_node_segments: set[tuple[int, str, str]] = set()
+    segments_by_tag: dict[str, set[str]] = defaultdict(set)
     tags_needed: set[str] = set()
     need_structure_tags: set[str] = set()
 
@@ -127,9 +161,11 @@ def _semantic_instruction_removal_leaks(source_root, output_root, semantic_remov
             text = _semantic_node_text(node)
             if text:
                 key = ("text", node.tag, text)
+                segments = _semantic_node_segments(node, text)
             elif _is_floating_semantic_node(node):
                 key = ("structure", node.tag, _semantic_structure_signature(node))
                 need_structure_tags.add(node.tag)
+                segments = set()
             else:
                 # Non-floating empty node (e.g. bare w:p skeleton) carries no instructional text.
                 continue
@@ -139,33 +175,55 @@ def _semantic_instruction_removal_leaks(source_root, output_root, semantic_remov
                 removed_counts[key] += 1
             if removal_entry not in key_removals[key]:
                 key_removals[key].append(removal_entry)
+            for seg in segments:
+                seg_key = (node.tag, seg)
+                segments_by_tag[node.tag].add(seg)
+                node_seg_id = (id(node), node.tag, seg)
+                if node_seg_id not in seen_node_segments:
+                    seen_node_segments.add(node_seg_id)
+                    removed_seg_counts[seg_key] += 1
+                if removal_entry not in seg_removals[seg_key]:
+                    seg_removals[seg_key].append(removal_entry)
 
     if not removed_counts:
         return leaks
 
-    def _count_matching(tree_root) -> Counter:
-        counts: Counter = Counter()
+    def _count_matching(tree_root) -> tuple[Counter, Counter]:
+        exact_counts: Counter = Counter()
+        seg_counts: Counter = Counter()
         for tag in tags_needed:
             want_struct = tag in need_structure_tags
+            tag_segments = segments_by_tag.get(tag) or ()
             for elem in tree_root.iter(tag):
                 text = _semantic_node_text(elem)
                 if text:
                     key = ("text", tag, text)
                     if key in removed_counts:
-                        counts[key] += 1
+                        exact_counts[key] += 1
+                    for seg in tag_segments:
+                        if seg in text:
+                            seg_counts[(tag, seg)] += 1
                 elif want_struct:
                     key = ("structure", tag, _semantic_structure_signature(elem))
                     if key in removed_counts:
-                        counts[key] += 1
-        return counts
+                        exact_counts[key] += 1
+        return exact_counts, seg_counts
 
-    source_counts = _count_matching(source_root)
-    output_counts = _count_matching(output_root)
+    source_counts, source_seg_counts = _count_matching(source_root)
+    output_counts, output_seg_counts = _count_matching(output_root)
     reported: set[tuple[str, str]] = set()
     for key, removed in removed_counts.items():
         allowed = max(0, source_counts[key] - removed)
         if output_counts[key] > allowed:
             for entry in key_removals[key]:
+                ident = (entry["node_id"], entry["location"])
+                if ident not in reported:
+                    reported.add(ident)
+                    leaks.append(entry)
+    for seg_key, removed in removed_seg_counts.items():
+        allowed = max(0, source_seg_counts[seg_key] - removed)
+        if output_seg_counts[seg_key] > allowed:
+            for entry in seg_removals[seg_key]:
                 ident = (entry["node_id"], entry["location"])
                 if ident not in reported:
                     reported.add(ident)
