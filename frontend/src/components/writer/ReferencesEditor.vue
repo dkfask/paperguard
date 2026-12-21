@@ -62,7 +62,7 @@
         </button>
         <button class="tiny danger" type="button" @click="removeReference(index)">{{ t('common.remove') }}</button>
       </header>
-      <textarea v-if="!block.reference" :value="block.text" rows="3" :placeholder="t('writer.referencePlaceholder')" @input="onLegacyInput(block, $event)"></textarea>
+      <textarea v-if="!block.reference" :value="block.text" rows="3" :placeholder="t('writer.referencePlaceholder')" @input="onLegacyInput(block, $event)" @paste="onLegacyPaste(block, $event)"></textarea>
       <template v-else>
       <p v-if="block.reference.kind === 'unparsed'" class="hint">{{ t('writer.refNeedsFacts') }}</p>
       <div v-if="suggestionFor(block)" class="reference-suggestion">
@@ -177,8 +177,25 @@ function applySuggestion(block) {
 }
 function placeholder(field) { return ({ authors: '张三；李四', title: '题名', source: '期刊 / 来源', year: '2026', pages: '1-8', url: 'https://…' })[field] || '' }
 function changed() { emit('change') }
+const MULTI_ENTRY_NEWLINE = /\r?\n\s*(?:\[\s*[0-9０-９]+\s*\]|［\s*[0-9０-９]+\s*］)/
+function routeToPasteSplitter(text) {
+  pasteOpen.value = true
+  pasteText.value = text
+  inlineError.value = t('writer.referenceUsePasteSplitter')
+}
+function onLegacyPaste(_block, event) {
+  const pasted = event.clipboardData?.getData('text/plain') || ''
+  if (!MULTI_ENTRY_NEWLINE.test(pasted)) return
+  event.preventDefault()
+  routeToPasteSplitter(pasted)
+}
 function onLegacyInput(block, event) {
   const nextText = event.target.value
+  if (MULTI_ENTRY_NEWLINE.test(nextText)) {
+    event.target.value = block.text || ''
+    routeToPasteSplitter(nextText)
+    return
+  }
   try {
     const runs = reconcileInlineRuns(block.inline_runs, block.text || '', nextText)
     if (block.inline_runs?.length) block.inline_runs = runs

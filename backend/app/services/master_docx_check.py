@@ -19,8 +19,11 @@ from app.services.document_assets import resolve_document_image_path
 from app.services.docx_smartart import PARTS as SMARTART_PARTS, diagram_token, label_size, read_inline_smartart, read_package_part
 from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, numbering_font_error
 from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
-from app.services.references import (ReferenceInlineMappingError, reference_block_text, reference_inline_runs,
-                                     reference_number_for, uses_sequential_reference_numbering)
+from app.services.references import (
+    ReferenceInlineMappingError, has_multi_entry_reference_break, reference_block_text,
+    reference_inline_runs, reference_number_for, uses_sequential_reference_numbering,
+)
+from app.services.master_docx_renderer import fit_image_dimensions_cm
 from app.services.source_template_profile import (
     verify_profile, digest, commentless_source, package_manifest, resolve_effective_headings,
 )
@@ -2048,6 +2051,11 @@ def inspect_master_output(data, project, template, source, report):
                                 content_style(virtual,props,block,text)
                             continue
                         check("text",len(nodes)==1 and nodes[0].tag==qn("w:p") and paragraph_text(nodes[0])==text,block.id)
+                        if is_reference and len(nodes)==1 and nodes[0].tag==qn("w:p"):
+                            check("reference_paragraph_boundary",
+                                  not has_multi_entry_reference_break(paragraph_text(nodes[0])),
+                                  block.id,
+                                  expected="one reference entry per Word paragraph (no soft break before [n])")
                         if len(nodes)==1 and nodes[0].tag==qn("w:p"):
                             apply_digits = bool(digit_rule and heading["kind"] in BODY_KINDS)
                             expected_props = {**props, "paragraph.keep_next": True} if block.id in blank_keep_blocks else props
@@ -2122,10 +2130,12 @@ def inspect_master_output(data, project, template, source, report):
                                 from docx.image.image import Image
                                 image=Image.from_file(str(path)); ratio=image.width/image.height
                                 w,h=[int(extents[0].get(k,"0"))/360000 for k in ("cx","cy")]
-                                wanted_w=block.image.width_cm or (block.image.height_cm*ratio if block.image.height_cm else min(maximum_width,image.width/360000))
-                                wanted_h=block.image.height_cm or wanted_w/ratio
-                                scale=min(1,maximum_width/wanted_w,maximum_height/wanted_h)
-                                check("image_geometry",w>0 and h>0 and abs(w-wanted_w*scale)<.01 and abs(h-wanted_h*scale)<.01,block.id)
+                                expected_w, expected_h = fit_image_dimensions_cm(
+                                    image.width, image.height, block.image.width_cm, block.image.height_cm,
+                                    maximum_width, maximum_height,
+                                )
+                                aspect_ok = w > 0 and h > 0 and abs((w / h) - ratio) / max(ratio, 1e-9) < 0.01
+                                check("image_geometry",w>0 and h>0 and aspect_ok and abs(w-expected_w)<.01 and abs(h-expected_h)<.01,block.id)
                             else:
                                 check("image_geometry",False,block.id)
                         check("image_line_spacing", len(nodes) == 2

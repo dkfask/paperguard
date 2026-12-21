@@ -11,6 +11,41 @@ from app.models.project import InlineTextRun, ReferenceLanguageFact, ReferenceYe
 
 
 _REFERENCE_NUMBER_PREFIX = re.compile(r"^\s*(?:\[\s*(\d+)\s*\]|［\s*(\d+)\s*］)")
+_REFERENCE_ENTRY_LINE_PREFIX = re.compile(r"^\s*(?:\[\s*[0-9０-９]+\s*\]|［\s*[0-9０-９]+\s*］)")
+_REFERENCE_MULTI_ENTRY_BREAK = re.compile(r"\r?\n\s*(?:\[\s*[0-9０-９]+\s*\]|［\s*[0-9０-９]+\s*］)")
+
+
+def has_multi_entry_reference_break(text: str) -> bool:
+    """Return True when one paragraph string packs multiple [n] reference entries."""
+    raw = str(text or "")
+    return bool(_REFERENCE_MULTI_ENTRY_BREAK.search(raw))
+
+
+def split_multi_entry_reference_text(text: str) -> list[str]:
+    """Split a legacy multi-entry reference string at bracketed [n] line starts."""
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not any(line.strip() for line in lines):
+        return []
+    if not has_multi_entry_reference_break("\n".join(lines)):
+        return [text]
+    entries: list[str] = []
+    current: list[str] = []
+    def _flush() -> None:
+        while current and not current[-1].strip():
+            current.pop()
+        if current:
+            entries.append("\n".join(current))
+            current.clear()
+    for line in lines:
+        if _REFERENCE_ENTRY_LINE_PREFIX.match(line):
+            _flush()
+            current.append(line)
+        elif current:
+            current.append(line)
+        elif line.strip():
+            current.append(line)
+    _flush()
+    return entries if len(entries) > 1 else [text]
 
 _TYPE_MARKERS = {
     "journal": "J",

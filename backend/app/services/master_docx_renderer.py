@@ -21,7 +21,10 @@ from app.services.document_assets import resolve_document_image_path
 from app.services.docx_smartart import append_inline_smartart, diagram_token
 from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, apply_digit_font
 from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
-from app.services.references import ReferenceInlineMappingError, reference_block_text, reference_inline_runs, reference_number_for
+from app.services.references import (
+    ReferenceInlineMappingError, has_multi_entry_reference_break, reference_block_text,
+    reference_inline_runs, reference_number_for,
+)
 from app.services.source_template_profile import (
     ProfileError, verify_profile, commentless_source, package_manifest, digest, _heading_instruction,
     resolve_effective_headings, _BODY_HEADING_KINDS,
@@ -103,23 +106,78 @@ def apply_page_layout(root, page_layout: dict[str, float] | None):
             node.set(qn(attribute), str(round(float(layout[key]) * 567)))
 
 
+_PPR_ORDER = (
+    "w:pStyle", "w:keepNext", "w:keepLines", "w:pageBreakBefore", "w:framePr",
+    "w:widowControl", "w:numPr", "w:suppressLineNumbers", "w:pBdr", "w:shd",
+    "w:tabs", "w:suppressAutoHyphens", "w:kinsoku", "w:wordWrap", "w:overflowPunct",
+    "w:topLinePunct", "w:autoSpaceDE", "w:autoSpaceDN", "w:bidi", "w:adjustRightInd",
+    "w:snapToGrid", "w:spacing", "w:ind", "w:contextualSpacing", "w:mirrorIndents",
+    "w:suppressOverlap", "w:jc", "w:textDirection", "w:textAlignment",
+    "w:textboxTightWrap", "w:outlineLvl", "w:divId", "w:cnfStyle", "w:rPr",
+    "w:sectPr", "w:pPrChange",
+)
+_PPR_RANK = {qn(name): index for index, name in enumerate(_PPR_ORDER)}
+
+
+def _ppr_child(ppr, tag, **attrs):
+    target = qn(tag)
+    node = ppr.find(target)
+    if node is None:
+        node = etree.Element(target)
+        target_rank = _PPR_RANK.get(target, len(_PPR_ORDER))
+        for index, current in enumerate(ppr):
+            if _PPR_RANK.get(current.tag, len(_PPR_ORDER)) > target_rank:
+                ppr.insert(index, node)
+                break
+        else:
+            ppr.append(node)
+    for key, value in attrs.items():
+        node.set(qn("w:" + key), str(value))
+    return node
+
+
+def fit_image_dimensions_cm(
+    source_width_emu: float,
+    source_height_emu: float,
+    requested_w_cm: float | None,
+    requested_h_cm: float | None,
+    max_width_cm: float,
+    max_height_cm: float,
+) -> tuple[float, float]:
+    """Fit an image inside optional requested bounds and the page box, preserving aspect ratio."""
+    if source_width_emu <= 0 or source_height_emu <= 0:
+        raise ProfileError("图片原始尺寸无效")
+    ratio = float(source_width_emu) / float(source_height_emu)
+    if requested_w_cm is not None and requested_h_cm is not None:
+        image_w = min(float(requested_w_cm), float(requested_h_cm) * ratio)
+        image_h = image_w / ratio
+    elif requested_w_cm is not None:
+        image_w = float(requested_w_cm)
+        image_h = image_w / ratio
+    elif requested_h_cm is not None:
+        image_h = float(requested_h_cm)
+        image_w = image_h * ratio
+    else:
+        image_w = min(float(max_width_cm), float(source_width_emu) / 360000.0)
+        image_h = image_w / ratio
+    scale = min(1.0, float(max_width_cm) / image_w, float(max_height_cm) / image_h)
+    return image_w * scale, image_h * scale
+
+
 def apply_properties(paragraph, properties: dict):
     """Write normalized properties with their original units; no point/line mixing."""
     ppr = paragraph.find(qn("w:pPr"))
     if ppr is None:
         ppr = etree.Element(qn("w:pPr")); paragraph.insert(0, ppr)
-    if "paragraph.align" in properties:
-        align = properties["paragraph.align"]
-        child(ppr, "w:jc", val="both" if align == "justify" else align)
     for prop, tag in (("keep_next", "keepNext"), ("page_break_before", "pageBreakBefore"), ("keep_lines", "keepLines"), ("widow_control", "widowControl")):
         key = "paragraph." + prop
         if key in properties:
-            child(ppr, "w:" + tag, val=int(properties[key]))
+            _ppr_child(ppr, "w:" + tag, val=int(properties[key]))
     for name in ("before", "after", "line"):
         value = properties.get("paragraph.spacing." + name)
         if not isinstance(value, dict):
             continue
-        spacing = child(ppr, "w:spacing")
+        spacing = _ppr_child(ppr, "w:spacing")
         if name == "line":
             kind = value.get("kind", "auto")
             spacing.set(qn("w:lineRule"), kind)
@@ -143,7 +201,7 @@ def apply_properties(paragraph, properties: dict):
         value = properties.get("paragraph.indent." + name)
         if not isinstance(value, dict):
             continue
-        indent = child(ppr, "w:ind")
+        indent = _ppr_child(ppr, "w:ind")
         indent.attrib.pop(qn("w:" + attr), None); indent.attrib.pop(qn("w:" + attr + "Chars"), None)
         # First-line and hanging indents are alternatives in one w:ind.
         # Even an explicit firstLine=0 can suppress a nonzero hanging indent.
@@ -151,10 +209,22 @@ def apply_properties(paragraph, properties: dict):
             continue
         chars = value.get("unit") == "character"
         indent.set(qn("w:" + attr + ("Chars" if chars else "")), str(round(value["value"] * (100 if chars else 20))))
+        # Retain a matching physical twips fallback alongside hangingChars so
+        # readers that ignore *Chars still align continuation lines properly.
+        if name == "hanging" and chars and value["value"] != 0:
+            size = properties.get("font.size")
+            if isinstance(size, dict) and size.get("unit") == "pt":
+                size_pt = size.get("value")
+                if (isinstance(size_pt, (int, float)) and not isinstance(size_pt, bool)
+                        and math.isfinite(size_pt) and size_pt > 0):
+                    indent.set(qn("w:hanging"), str(round(value["value"] * size_pt * 20)))
         # Word can retain an inherited physical first-line offset even when
         # firstLineChars is explicitly zero. Reset both representations.
         if name == "first_line" and chars and value["value"] == 0:
             indent.set(qn("w:firstLine"), "0")
+    if "paragraph.align" in properties:
+        align = properties["paragraph.align"]
+        _ppr_child(ppr, "w:jc", val="both" if align == "justify" else align)
     for run in paragraph.iter(qn("w:r")):
         rpr = run.find(qn("w:rPr"))
         if rpr is None:
@@ -1004,6 +1074,8 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                 if is_reference:
                     reference_number += 1
                 text = reference_block_text(block, reference_number_for(block, reference_number) if is_reference else None)
+                if is_reference and has_multi_entry_reference_break(text):
+                    raise ProfileError("每条参考文献必须作为独立段落保存，不能在同一条内通过换行合并多条文献")
                 if block.inline_runs and "".join(run.text for run in block.inline_runs) != block.text:
                     raise ProfileError("行内格式与段落文字不一致，无法保留原文")
                 try:
@@ -1045,12 +1117,11 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
                     if path is None:
                         raise ProfileError("图片不属于当前项目或文件不存在")
                     shape = paragraph.add_run().add_picture(str(path))
-                    ratio = float(shape.width) / float(shape.height)
-                    # Imported pictures retain their display proportions within the frozen page.
-                    image_w = requested_w or (requested_h * ratio if requested_h else min(width, float(shape.width)/360000))
-                    image_h = requested_h or image_w/ratio
-                    scale = min(1, width/image_w, height/image_h)
-                    shape.width, shape.height = Cm(image_w*scale), Cm(image_h*scale)
+                    # Preserve source aspect ratio inside requested bounds and the frozen page box.
+                    final_w, final_h = fit_image_dimensions_cm(
+                        float(shape.width), float(shape.height), requested_w, requested_h, width, height,
+                    )
+                    shape.width, shape.height = Cm(final_w), Cm(final_h)
                 p = paragraph._p
                 image_props = {k: v for k, v in props.items() if k != "paragraph.indent.hanging"}
                 apply_properties(p, {**image_props, "paragraph.spacing.line": image_line_spacing(props),
