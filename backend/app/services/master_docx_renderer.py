@@ -20,7 +20,10 @@ from app.models.project import BlockType
 from app.services.document_assets import resolve_document_image_path
 from app.services.docx_smartart import append_inline_smartart, diagram_token
 from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, apply_digit_font
-from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
+from app.services.master_layout_anchors import (
+    block_bookmark_name, block_requires_layout_bookmark, leading_blank_heading_blocks,
+    section_has_meaningful_content,
+)
 from app.services.references import (
     ReferenceInlineMappingError, has_multi_entry_reference_break, reference_block_text,
     reference_inline_runs, reference_number_for,
@@ -408,6 +411,8 @@ def add_block_bookmarks(root, project, profile, effective_headings):
         if heading is None or heading["kind"] == "toc":
             continue
         for block in section.paragraphs:
+            if not block_requires_layout_bookmark(block):
+                continue
             matches = controls.get("pg-block:" + block.id, [])
             if len(matches) != 1:
                 raise ProfileError("无法定位内容块以建立稳定锚点")
@@ -983,6 +988,65 @@ def page_box(root, source_index: int):
     return max(1, (width-left-right)/567), max(1, (height-top-bottom)/567 - 1.5)
 
 
+def preserved_declaration_nodes(source_root, profile, heading, *, source_headings=None):
+    """Clone non-instruction, non-placeholder body nodes from a fixed declaration region.
+
+    Only consulted when the student has not written custom declaration content.
+    Nodes flagged by ``removals``, ``semantic_instruction_removals``, or
+    ``sample_placeholder_removals`` (or containing any such descendant) are
+    always excluded. Section breaks, explicit page/column breaks, and source
+    bookmarks are stripped from the clones because ``prepare_source`` owns
+    document structure and bookmark uniqueness outside ``pg-region``.
+    """
+    if heading.get("kind") != "declaration" or heading.get("inline"):
+        return []
+    body = source_root.find(qn("w:body"))
+    if body is None:
+        return []
+    original = list(body)
+    fixed_headings = source_headings if source_headings is not None else profile.get("headings", [])
+    source_entry = next((h for h in fixed_headings if h.get("key") == heading.get("key")), None)
+    if source_entry is None:
+        return []
+    pos = fixed_headings.index(source_entry)
+    start = source_entry["index"]
+    end = fixed_headings[pos + 1]["index"] if pos + 1 < len(fixed_headings) else len(original)
+    if not (0 <= start < end <= len(original)):
+        return []
+    ns = {k: v for element in source_root.iter() for k, v in element.nsmap.items() if k}
+    excluded_ids = {
+        id(node)
+        for path in profile.get("removals", [])
+        for node in source_root.xpath(path, namespaces=ns)
+    }
+    for removal in profile.get("semantic_instruction_removals", []):
+        if removal.get("part", "word/document.xml") == "word/document.xml":
+            excluded_ids.update(id(node) for node in source_root.xpath(removal["location"], namespaces=ns))
+    if profile.get("sample_placeholder_removals"):
+        from app.services.sample_placeholders import find_sample_placeholder_nodes
+        excluded_ids.update(id(node) for _, node in find_sample_placeholder_nodes(source_root))
+    kept = []
+    for node in original[start + 1:end]:
+        if node.tag == qn("w:sectPr") or any(id(item) in excluded_ids for item in node.iter()):
+            continue
+        if node.tag == qn("w:p"):
+            text = "".join(t.text or "" for t in node.findall(".//" + qn("w:t"))).strip()
+            has_media = bool(node.xpath(".//w:drawing | .//w:pict", namespaces=NS))
+            if not text and not has_media:
+                continue
+        elif node.tag != qn("w:tbl"):
+            continue
+        cloned = copy.deepcopy(node)
+        for sect in cloned.findall(f"{qn('w:pPr')}/{qn('w:sectPr')}"):
+            sect.getparent().remove(sect)
+        for br in cloned.xpath(".//w:br[@w:type='page' or @w:type='column']", namespaces=NS):
+            br.getparent().remove(br)
+        for marker in cloned.xpath(".//w:bookmarkStart | .//w:bookmarkEnd", namespaces=NS):
+            marker.getparent().remove(marker)
+        kept.append(cloned)
+    return kept
+
+
 def render_master_docx(project, template, out_path: str, *, source_path: str):
     source = Path(source_path).read_bytes()
     profile = verify_profile(template, source)
@@ -1002,6 +1066,13 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     with zipfile.ZipFile(io.BytesIO(source)) as zf:
         source_root = load_part(zf, "word/document.xml")
         boxes = {h["key"]: h["page_box_cm"] for h in headings}
+        preserved_declarations = {
+            heading["key"]: preserved_declaration_nodes(
+                source_root, profile, heading, source_headings=profile.get("headings", []),
+            )
+            for heading in headings
+            if heading["kind"] == "declaration" and not section_has_meaningful_content(sections[heading["key"]])
+        }
         root = prepare_source(source_root, profile, project.meta,
                                effective_headings=headings, structure_edited=structure_edited,
                                source_archive=zf)
@@ -1062,6 +1133,10 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
         if heading["kind"] == "heading1":
             chapter += 1; figure = table_number = 0
         region = root.xpath(".//w:sdt[w:sdtPr/w:tag/@w:val=$tag]/w:sdtContent", namespaces=NS, tag="pg-region:"+heading["key"])[0]
+        preserved = preserved_declarations.get(heading["key"], [])
+        if preserved:
+            region.extend(preserved)
+            continue
         props = heading["properties"]
         width, height = boxes[heading["key"]]
         reference_number = 0

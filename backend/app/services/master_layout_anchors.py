@@ -29,6 +29,24 @@ def block_bookmark_name(block_id: str, role: str) -> str:
     return prefixes[role] + hashlib.sha256(block_id.encode("utf-8")).hexdigest()[:32]
 
 
+def block_requires_layout_bookmark(block) -> bool:
+    """Return True when a rendered block carries content that can be anchored.
+
+    Empty/whitespace-only paragraphs (such as untouched default placeholder
+    blocks like ``declaration-p1``) produce no visible run for PDF named
+    destinations in Linux LibreOffice 7.3.7.2. Non-empty paragraphs and all
+    image, table, and equation blocks always require strict layout bookmarks.
+    """
+    if block.type != BlockType.PARAGRAPH:
+        return True
+    return bool(reference_block_text(block).strip())
+
+
+def section_has_meaningful_content(section) -> bool:
+    """Return True when a section contains at least one anchorable content block."""
+    return any(block_requires_layout_bookmark(block) for block in section.paragraphs)
+
+
 def required_layout_bookmarks(project, profile) -> list[str]:
     """List every heading and generated content boundary requiring measurement.
 
@@ -43,6 +61,8 @@ def required_layout_bookmarks(project, profile) -> list[str]:
         if section.key not in by_key:
             continue
         for block in section.paragraphs:
+            if not block_requires_layout_bookmark(block):
+                continue
             names.extend(block_bookmark_name(block.id, role) for role in ("start", "end"))
             if ((block.type == BlockType.IMAGE and block.image)
                     or (block.type == BlockType.TABLE and block.table)):

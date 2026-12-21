@@ -95,11 +95,17 @@ def create_project_from_template(
             for child in node.children:
                 walk(child)
             return
+        # 声明/原创承诺书通常为模板固定页，默认不生成空占位段落以免产生无内容锚点
+        paragraphs = (
+            []
+            if node.type == SectionType.DECLARATION
+            else [ParagraphBlock(id=f"{node.key}-p1", text="")]
+        )
         # 所有需要写作的节(标题节/正文容器/摘要/参考文献等)都带段落列表
         sections.append(ProjectSection(
             key=node.key, type=node.type.value, title=node.title,
             required=node.required,
-            paragraphs=[ParagraphBlock(id=f"{node.key}-p1", text="")],
+            paragraphs=paragraphs,
         ))
         for child in node.children:
             walk(child)
