@@ -541,6 +541,7 @@ async function onImportPick(e) {
         importResult.value = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
         importOpen.value = true
       } catch (syncErr) {
+        importNotice.value = ''
         error.value = syncErr.message || t('common.operationFailed')
       } finally {
         importing.value = false

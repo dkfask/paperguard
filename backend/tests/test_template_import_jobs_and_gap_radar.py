@@ -445,3 +445,142 @@ def test_sync_parse_backward_compatible_and_records_gaps(tmp_path: Path, monkeyp
         gaps = client.get("/api/templates/capability-gaps").json()
         assert gaps["summary"]["total_imports_analyzed"] == 1
         assert any(i["gap_code"] == "source_equation_omml" for i in gaps["items"])
+
+
+def test_staging_dir_cleaned_on_success_and_preserved_only_while_retryable(tmp_path: Path, monkeypatch):
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user("admin-a", "admin", org_id="org-a")
+    client = TestClient(app)
+
+    # 1. Success cleans up per-job staging dir immediately.
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("ok.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        ok_job_id = enq.json()["job_id"]
+        ok_stage = tij._job_stage_dir(ok_job_id)
+        assert ok_stage.is_dir() and (ok_stage / "source.docx").is_file()
+
+        res = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert ok_job_id in res["succeeded"]
+        assert not ok_stage.exists()
+
+    # 2. Retryable failure preserves staging dir, retry succeeds and then cleans it.
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("retry.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        r_job_id = enq.json()["job_id"]
+        r_stage = tij._job_stage_dir(r_job_id)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("transient error")
+
+        monkeypatch.setattr(tij, "parse_template_candidate", boom)
+        tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert r_stage.is_dir() and (r_stage / "source.docx").is_file()
+
+        with store.workflow_transaction() as conn:
+            conn.execute("UPDATE jobs SET state = 'failed', attempt_count = 3 WHERE id = ?", (r_job_id,))
+
+        retry = client.post(f"/api/templates/import-jobs/{r_job_id}/retry")
+        assert retry.status_code == 200
+
+        from app.services.template_engine import parse_docx_template as real_parse
+        monkeypatch.setattr(tij, "parse_template_candidate", real_parse)
+        second = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert r_job_id in second["succeeded"]
+        assert not r_stage.exists()
+
+    # 3. Exhausted manual retry budget is terminal: cleans staging dir & /retry returns 409.
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("exhausted.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        e_job_id = enq.json()["job_id"]
+        e_stage = tij._job_stage_dir(e_job_id)
+        rec = store.get_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, e_job_id)
+        rec["manual_retry_count"] = tij.MAX_MANUAL_RETRIES
+        store.save_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, rec)
+
+        monkeypatch.setattr(tij, "parse_template_candidate", boom)
+        tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert not e_stage.exists()
+        assert store.get_job(e_job_id)["state"] == "failed"
+        failed_data = client.get(f"/api/templates/import-jobs/{e_job_id}").json()
+        assert failed_data["retryable"] is False
+        assert client.post(f"/api/templates/import-jobs/{e_job_id}/retry").status_code == 409
+
+
+def test_stale_staging_dir_cleanup_preserves_recent_dirs(tmp_path: Path, monkeypatch):
+    import os
+    import time
+
+    _env_store(tmp_path, monkeypatch)
+    old_job = "tpljob-stale000001"
+    fresh_job = "tpljob-fresh000002"
+    old_dir = tij._job_stage_dir(old_job)
+    fresh_dir = tij._job_stage_dir(fresh_job)
+    old_dir.mkdir(parents=True)
+    fresh_dir.mkdir(parents=True)
+    (old_dir / "source.docx").write_bytes(b"old")
+    (fresh_dir / "source.docx").write_bytes(b"fresh")
+
+    expired_ts = time.time() - (tij.STALE_STAGING_TTL_SECONDS + 3600)
+    os.utime(old_dir, (expired_ts, expired_ts))
+
+    removed = tij.cleanup_stale_staging_dirs()
+    assert removed == 1
+    assert not old_dir.exists()
+    assert fresh_dir.exists()
+
+
+def test_general_document_platform_flag_gates_all_four_routes_and_worker(tmp_path: Path, monkeypatch):
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user("admin-a", "admin", org_id="org-a")
+    client = TestClient(app)
+
+    # Enqueue one job while flag is enabled, then disable flag before worker runs.
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("gated.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        job_id = enq.json()["job_id"]
+        stage_dir = tij._job_stage_dir(job_id)
+        assert stage_dir.is_dir()
+
+    monkeypatch.setenv("PAPERGUARD_FEATURE_GENERAL_DOCUMENT_PLATFORM", "0")
+
+    # All 4 routes must fail closed (404 from require_general_document_platform).
+    with _client_for(store, admin):
+        assert client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("blocked.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        ).status_code == 404
+        assert client.get(f"/api/templates/import-jobs/{job_id}").status_code == 404
+        assert client.post(f"/api/templates/import-jobs/{job_id}/retry").status_code == 404
+        assert client.get("/api/templates/capability-gaps").status_code == 404
+
+    # Worker must fail closed terminally and immediately wipe staged uploads.
+    res = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+    assert len(res["failed"]) == 1
+    assert res["failed"][0]["error"] == "PLATFORM_FEATURE_DISABLED"
+    assert not stage_dir.exists()
+    job_row = store.get_job(job_id)
+    assert job_row["state"] == "failed"
+    rec = store.get_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, job_id)
+    assert rec["status"] == "failed"
+    assert rec["retryable"] is False
+    assert rec["error"]["code"] == "PLATFORM_FEATURE_DISABLED"

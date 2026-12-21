@@ -216,7 +216,7 @@ def require_template_job_actor(user: dict = Depends(current_user)) -> dict:
     return user
 
 
-@router.get("/capability-gaps")
+@router.get("/capability-gaps", dependencies=[Depends(require_general_document_platform)])
 def get_template_capability_gaps(
     org_id: str | None = Query(default=None),
     operating_unit_id: str | None = Query(default=None),
@@ -244,7 +244,7 @@ def get_template_capability_gaps(
     )
 
 
-@router.post("/import-jobs", status_code=202)
+@router.post("/import-jobs", status_code=202, dependencies=[Depends(require_general_document_platform)])
 async def create_template_import_job(
     file: UploadFile = File(...),
     spec_file: UploadFile | None = File(default=None),
@@ -300,7 +300,7 @@ async def create_template_import_job(
     )
 
 
-@router.get("/import-jobs/{job_id}")
+@router.get("/import-jobs/{job_id}", dependencies=[Depends(require_general_document_platform)])
 def get_template_import_job(
     job_id: str,
     actor: dict = Depends(require_template_job_actor),
@@ -322,7 +322,7 @@ def get_template_import_job(
     return project_import_job(record)
 
 
-@router.post("/import-jobs/{job_id}/retry")
+@router.post("/import-jobs/{job_id}/retry", dependencies=[Depends(require_general_document_platform)])
 def retry_template_import_job_endpoint(
     job_id: str,
     actor: dict = Depends(require_template_job_actor),

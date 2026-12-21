@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -20,6 +21,7 @@ from typing import Any, Callable, Literal
 from fastapi import HTTPException
 
 from app.core.context import RequestContext
+from app.core.feature_flags import general_document_platform_enabled
 from app.core.extract.specification import extract_writing_specification, render_specification_markdown
 from app.core.structured_logging import log_event
 from app.db import Store, new_id
@@ -54,6 +56,7 @@ TEMPLATE_CAPABILITY_GAP_KIND = "template_capability_gap"
 JOB_ID_RE = re.compile(r"^tpljob[-_][A-Za-z0-9_-]{6,64}$")
 MAX_JOB_ATTEMPTS = 3
 MAX_MANUAL_RETRIES = 3
+STALE_STAGING_TTL_SECONDS = 24 * 3600
 
 STAGE_META: dict[str, tuple[int, str]] = {
     "queued": (0, "已入队，等待后台处理"),
@@ -82,6 +85,7 @@ _STATIC_ERROR_MESSAGES: dict[str, str] = {
     "PARSE_FAILED": "模板结构解析失败，请检查 Word 文件完整性后重试。",
     "WORKER_EXECUTION_ERROR": "后台处理遇到异常，请稍后重试或联系管理员。",
     "ADMISSION_FAILED": "模板准入评估失败，请检查文件结构后重试。",
+    "PLATFORM_FEATURE_DISABLED": "通用文档平台尚未开放，后台导入任务已终止。",
 }
 
 
@@ -169,10 +173,36 @@ def _staged_inputs_valid(job_id: str, expected_sha256: str = "") -> bool:
 def _cleanup_staged_inputs(job_id: str) -> None:
     try:
         stage_dir = _job_stage_dir(job_id)
-        if stage_dir.exists():
+        if stage_dir.exists() and not stage_dir.is_symlink():
             shutil.rmtree(stage_dir, ignore_errors=True)
     except Exception:
         pass
+
+
+def cleanup_stale_staging_dirs(*, max_age_seconds: int = STALE_STAGING_TTL_SECONDS) -> int:
+    """Remove abandoned staged upload directories older than ``max_age_seconds``."""
+    removed = 0
+    cutoff = time.time() - max(0, int(max_age_seconds))
+    try:
+        root = _staging_root()
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not JOB_ID_RE.fullmatch(entry.name):
+                continue
+            resolved = entry.resolve()
+            if root not in resolved.parents:
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if mtime <= cutoff:
+                shutil.rmtree(resolved, ignore_errors=True)
+                removed += 1
+    except Exception:
+        LOGGER.warning("stale template_import_jobs staging sweep failed", exc_info=True)
+    return removed
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +614,7 @@ def enqueue_template_import_job(
     template_name: str = "",
 ) -> dict[str, Any]:
     """Stage validated upload bytes and enqueue a durable ``template.import`` job."""
+    cleanup_stale_staging_dirs()
     job_id = new_id("tpljob")
     scope = extract_actor_scope(manager)
     meta = _write_staged_inputs(
@@ -760,6 +791,8 @@ def run_template_import_job(
 
     def _fail(error_code: str, *, retryable: bool, message: str = "") -> dict[str, Any]:
         err = _sanitize_error(error_code, message)
+        manual_retry_count = int(record.get("manual_retry_count") or 0)
+        effective_retryable = bool(retryable) and manual_retry_count < MAX_MANUAL_RETRIES
         if not discovered_gaps and (fact_bundle is not None or admission_report is not None):
             discovered_gaps.extend(extract_capability_gaps(
                 fact_bundle=fact_bundle,
@@ -783,13 +816,30 @@ def run_template_import_job(
             status="failed",
             extra={
                 "error": err,
-                "retryable": bool(retryable),
+                "retryable": effective_retryable,
                 "gap_entries": gap_dicts,
             },
         )
-        if lease_token:
+        if not effective_retryable:
+            # Terminal failure: clean staged uploads immediately and park job row.
+            _cleanup_staged_inputs(job_id)
+            if lease_token:
+                now_text = _now()
+                with store.workflow_transaction() as conn:
+                    conn.execute(
+                        "UPDATE jobs SET state = 'failed', attempt_count = max_attempts, "
+                        "lease_until = NULL, lease_token = NULL, "
+                        "leased_by = NULL, last_error = ?, updated_at = ? "
+                        "WHERE id = ? AND state = 'running' AND lease_token = ?",
+                        (err["code"][:2000], now_text, job_id, lease_token),
+                    )
+        elif lease_token:
             repository.fail_job(job_id, error=err["code"], lease_token=lease_token, retry_delay_seconds=10)
-        return {"status": "failed", "error_code": err["code"], "retryable": retryable}
+        return {"status": "failed", "error_code": err["code"], "retryable": effective_retryable}
+
+    # Fail-closed platform rollout gate: never process queued jobs while disabled.
+    if not general_document_platform_enabled():
+        return _fail("PLATFORM_FEATURE_DISABLED", retryable=False)
 
     try:
         stage_dir = _job_stage_dir(job_id)
@@ -985,6 +1035,8 @@ def run_template_import_job(
             )
             if lease_token:
                 repository.complete_job(job_id, lease_token=lease_token)
+            # Terminal success: delete staged source/spec uploads immediately (AGENTS.md L77).
+            _cleanup_staged_inputs(job_id)
             return {"status": "succeeded", "candidate_id": candidate.candidate_id}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1000,6 +1052,7 @@ def consume_template_import_jobs(
     limit: int = 10,
 ) -> dict[str, Any]:
     """Claim and execute queued ``template.import`` jobs in the standalone worker."""
+    cleanup_stale_staging_dirs()
     repository = WorkflowRepository(store)
     succeeded: list[str] = []
     failed: list[dict[str, str]] = []
@@ -1092,10 +1145,12 @@ __all__ = [
     "JOB_ID_RE",
     "MAX_JOB_ATTEMPTS",
     "MAX_MANUAL_RETRIES",
+    "STALE_STAGING_TTL_SECONDS",
     "STAGE_META",
     "TEMPLATE_CAPABILITY_GAP_KIND",
     "TEMPLATE_IMPORT_JOB_RECORD_KIND",
     "TEMPLATE_IMPORT_JOB_TYPE",
+    "cleanup_stale_staging_dirs",
     "compact_sandbox_summary",
     "consume_template_import_jobs",
     "enqueue_template_import_job",
