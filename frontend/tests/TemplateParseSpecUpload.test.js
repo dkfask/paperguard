@@ -154,4 +154,67 @@ describe('Templates.vue async import jobs flow', () => {
     await vi.advanceTimersByTimeAsync(5000)
     expect(fetchMock.mock.calls.length).toBe(callsBeforeUnmount)
   })
+
+  it('ignores stale in-flight poll responses after starting a new import or dismissing polling', async () => {
+    vi.useFakeTimers()
+    let resolveStalePollA
+    const stalePollA = new Promise((resolve) => { resolveStalePollA = resolve })
+
+    const queuedA = { job_id: 'tpljob-staleA1', status: 'queued', stage: 'queued', progress_pct: 0, poll_url: '/api/templates/import-jobs/tpljob-staleA1', created_at: '2026-12-21T00:00:00Z' }
+    const queuedB = { job_id: 'tpljob-freshB2', status: 'queued', stage: 'queued', progress_pct: 0, poll_url: '/api/templates/import-jobs/tpljob-freshB2', created_at: '2026-12-21T00:00:01Z' }
+    const runningB = { ...queuedB, status: 'running', stage: 'probing', stage_label: '探测中B', progress_pct: 20 }
+
+    const fetchMock = vi.fn((url) => {
+      if (url === '/api/templates') return Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      if (url === '/api/templates/import-jobs') {
+        const postCount = fetchMock.mock.calls.filter(([u]) => u === '/api/templates/import-jobs').length
+        return Promise.resolve(new Response(JSON.stringify(postCount === 1 ? queuedA : queuedB), { status: 202, headers: { 'Content-Type': 'application/json' } }))
+      }
+      if (url === '/api/templates/import-jobs/tpljob-staleA1') return stalePollA
+      if (url === '/api/templates/import-jobs/tpljob-freshB2') return Promise.resolve(new Response(JSON.stringify(runningB), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      throw new Error(`unexpected url: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = await mountTemplatesView()
+    await flushPromises()
+
+    const fileInput = wrapper.get('[data-test="template-import-file"]')
+    Object.defineProperty(fileInput.element, 'files', { value: [new File(['a'], 'a.docx')], configurable: true })
+    await fileInput.trigger('change')
+    await flushPromises()
+
+    // Trigger poll for jobA (remains pending in-flight).
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(fetchMock).toHaveBeenCalledWith('/api/templates/import-jobs/tpljob-staleA1', expect.anything())
+
+    // Start new import jobB while jobA's poll is still in flight.
+    Object.defineProperty(fileInput.element, 'files', { value: [new File(['b'], 'b.docx')], configurable: true })
+    await fileInput.trigger('change')
+    await flushPromises()
+
+    // Resolve stale jobA poll as succeeded -> MUST be ignored completely!
+    resolveStalePollA(new Response(JSON.stringify({
+      ...queuedA,
+      status: 'succeeded',
+      stage: 'succeeded',
+      stage_label: '旧任务A完成',
+      progress_pct: 100,
+      candidate_id: 'cand-stale-A',
+      parse_result: { candidate_id: 'cand-stale-A', template_id: 'tpl-a', name: 'A', version: '1', definition: { sections: [], fields: [], styles: {}, extensions: {} }, admission_assessment: { status: 'office_review_required', blockers: [] } },
+      sandbox_report: { repair_status: 'clean_initial', rounds_executed: 0, max_rounds: 2, layout_verification: 'skipped_no_runner', final_scenarios: [], rounds: [] },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="base-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-job-stage"]').text()).not.toContain('旧任务A完成')
+
+    // Next poll runs for jobB only.
+    await vi.advanceTimersByTimeAsync(1200)
+    await flushPromises()
+    expect(wrapper.get('[data-test="import-job-stage"]').text()).toContain('探测中B')
+    const callsToA = fetchMock.mock.calls.filter(([u]) => u === '/api/templates/import-jobs/tpljob-staleA1').length
+    expect(callsToA).toBe(1)
+    wrapper.unmount()
+  })
 })

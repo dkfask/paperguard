@@ -584,3 +584,45 @@ def test_general_document_platform_flag_gates_all_four_routes_and_worker(tmp_pat
     assert rec["status"] == "failed"
     assert rec["retryable"] is False
     assert rec["error"]["code"] == "PLATFORM_FEATURE_DISABLED"
+
+
+def test_failed_import_after_save_template_source_removes_orphan_source_and_retry_leaves_one(tmp_path: Path, monkeypatch):
+    from app.services.template_source import template_source_dir
+
+    tpl_dir = tmp_path / "templates"
+    monkeypatch.setenv("PAPERGUARD_TEMPLATE_DIR", str(tpl_dir))
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user("admin-a", "admin", org_id="org-a")
+    client = TestClient(app)
+
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("orphan_check.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        job_id = enq.json()["job_id"]
+        stage_dir = tij._job_stage_dir(job_id)
+
+        real_save_candidate = tij.save_parsed_candidate
+        def fail_persist(*args, **kwargs):
+            raise RuntimeError("candidate write failed after save_template_source")
+
+        monkeypatch.setattr(tij, "save_parsed_candidate", fail_persist)
+        first = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert len(first["failed"]) == 1
+        # Zero orphan persisted source DOCX copies allowed on failed import, while staging stays for retry.
+        assert list(template_source_dir().glob("*.docx")) == []
+        assert stage_dir.is_dir() and (stage_dir / "source.docx").is_file()
+
+        with store.workflow_transaction() as conn:
+            conn.execute("UPDATE jobs SET state = 'failed', attempt_count = 3 WHERE id = ?", (job_id,))
+
+        assert client.post(f"/api/templates/import-jobs/{job_id}/retry").status_code == 200
+        monkeypatch.setattr(tij, "save_parsed_candidate", real_save_candidate)
+        second = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        assert job_id in second["succeeded"]
+        # Exactly 1 persisted source DOCX remains and 0 staging files remain.
+        assert len(list(template_source_dir().glob("*.docx"))) == 1
+        assert not stage_dir.exists()

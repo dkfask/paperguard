@@ -354,6 +354,7 @@ const STAGE_ORDER = {
 }
 let pollTimer = null
 let unmounted = false
+let importPollGeneration = 0
 
 const isJobActive = computed(() => importJob.value?.status === 'queued' || importJob.value?.status === 'running')
 
@@ -390,19 +391,21 @@ function clearPollTimer() {
 }
 
 function stopPolling() {
+  importPollGeneration += 1
   clearPollTimer()
   importing.value = false
 }
 
 function dismissImportJob() {
+  importPollGeneration += 1
   clearPollTimer()
   importJob.value = null
 }
 
-function scheduleNextPoll(jobId) {
+function scheduleNextPoll(jobId, generation = importPollGeneration) {
   clearPollTimer()
-  if (unmounted) return
-  pollTimer = setTimeout(() => { pollImportJob(jobId) }, POLL_INTERVAL_MS)
+  if (unmounted || generation !== importPollGeneration) return
+  pollTimer = setTimeout(() => { pollImportJob(jobId, generation) }, POLL_INTERVAL_MS)
 }
 
 function applyJobCompletion(data) {
@@ -418,11 +421,11 @@ function applyJobCompletion(data) {
   importing.value = false
 }
 
-async function pollImportJob(jobId) {
-  if (unmounted || !jobId) return
+async function pollImportJob(jobId, generation = importPollGeneration) {
+  if (unmounted || !jobId || generation !== importPollGeneration) return
   try {
     const data = await fetchTemplateImportJob(jobId)
-    if (unmounted) return
+    if (unmounted || generation !== importPollGeneration || importJob.value?.job_id !== jobId) return
     importJob.value = data
     if (data.status === 'succeeded') {
       clearPollTimer()
@@ -434,8 +437,9 @@ async function pollImportJob(jobId) {
       importing.value = false
       return
     }
-    scheduleNextPoll(jobId)
+    scheduleNextPoll(jobId, generation)
   } catch (err) {
+    if (unmounted || generation !== importPollGeneration || importJob.value?.job_id !== jobId) return
     clearPollTimer()
     importing.value = false
     error.value = err?.message || t('common.operationFailed')
@@ -445,22 +449,31 @@ async function pollImportJob(jobId) {
 async function retryImportJob() {
   const jobId = importJob.value?.job_id
   if (!jobId || retryingJob.value) return
+  importPollGeneration += 1
+  const generation = importPollGeneration
+  clearPollTimer()
   retryingJob.value = true
   error.value = ''
   try {
     const queued = await retryTemplateImportJob(jobId)
-    importJob.value = { ...importJob.value, ...queued, status: queued.status || 'queued', stage: queued.stage || 'queued', progress_pct: queued.progress_pct ?? 0, error: null, retryable: false }
+    if (unmounted || generation !== importPollGeneration) return
+    const nextJobId = queued.job_id || jobId
+    importJob.value = { ...importJob.value, ...queued, job_id: nextJobId, status: queued.status || 'queued', stage: queued.stage || 'queued', progress_pct: queued.progress_pct ?? 0, error: null, retryable: false }
     importing.value = true
-    scheduleNextPoll(queued.job_id || jobId)
+    scheduleNextPoll(nextJobId, generation)
   } catch (err) {
+    if (unmounted || generation !== importPollGeneration) return
     error.value = err?.message || t('common.operationFailed')
   } finally {
-    retryingJob.value = false
+    if (generation === importPollGeneration) {
+      retryingJob.value = false
+    }
   }
 }
 
 onBeforeUnmount(() => {
   unmounted = true
+  importPollGeneration += 1
   clearPollTimer()
 })
 
@@ -507,6 +520,8 @@ async function onImportPick(e) {
   const f = e.target.files?.[0]
   e.target.value = ''
   if (!f) return
+  importPollGeneration += 1
+  const generation = importPollGeneration
   clearPollTimer()
   importing.value = true
   error.value = ''
@@ -523,6 +538,7 @@ async function onImportPick(e) {
       runSandbox: true,
       enableVisualAssist: enableVisualAssist.value,
     })
+    if (unmounted || generation !== importPollGeneration) return
     importJob.value = {
       job_id: queued.job_id,
       status: queued.status || 'queued',
@@ -533,18 +549,24 @@ async function onImportPick(e) {
       error: null,
       retryable: false,
     }
-    scheduleNextPoll(queued.job_id)
+    scheduleNextPoll(queued.job_id, generation)
   } catch (err) {
+    if (unmounted || generation !== importPollGeneration) return
     if (err?.status === 404 || err?.status === 405) {
       importNotice.value = t('templates.importJob.syncFallbackNotice')
       try {
-        importResult.value = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
+        const parsed = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
+        if (unmounted || generation !== importPollGeneration) return
+        importResult.value = parsed
         importOpen.value = true
       } catch (syncErr) {
+        if (unmounted || generation !== importPollGeneration) return
         importNotice.value = ''
         error.value = syncErr.message || t('common.operationFailed')
       } finally {
-        importing.value = false
+        if (!unmounted && generation === importPollGeneration) {
+          importing.value = false
+        }
       }
       return
     }
@@ -584,6 +606,8 @@ async function publishFromCandidate(result) {
     importFile.value = null
     importSpecFile.value = null
     stripResult.value = null
+    importPollGeneration += 1
+    clearPollTimer()
     importJob.value = null
     importSandboxReport.value = null
     importGapEntries.value = []

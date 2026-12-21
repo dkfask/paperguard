@@ -44,7 +44,11 @@ from app.services.template_sandbox_repair import (
     extract_capability_gaps,
     run_template_sandbox_repair,
 )
-from app.services.template_source import resolve_template_source, save_template_source
+from app.services.template_source import (
+    delete_template_source,
+    resolve_template_source,
+    save_template_source,
+)
 from app.services.upload_security import validate_docx_bytes
 
 LOGGER = logging.getLogger("paperguard.template_import_jobs")
@@ -852,6 +856,8 @@ def run_template_import_job(
         raw_bytes = source_path.read_bytes()
         filename = str(meta.get("source_filename") or "template.docx")
         tmp_dir = Path(tempfile.mkdtemp(prefix="paperguard-tpljob-"))
+        saved_source_name = ""
+        candidate_persisted = False
         try:
             prepared_path = prepare_docx(raw_bytes, filename, tmp_dir).path
             docx_bytes = prepared_path.read_bytes()
@@ -871,26 +877,22 @@ def run_template_import_job(
                 filename=filename,
                 name=display_name,
             )
-            source_docx = save_template_source(docx_bytes, preserve_original=True)
-            stored_path = resolve_template_source(source_docx)
-            if stored_path is None:
-                return _fail("INVALID_SOURCE_DOCX", retryable=False)
-            stored_data = stored_path.read_bytes()
+            source_checksum = hashlib.sha256(docx_bytes).hexdigest()
             source_asset = TemplateAsset(
                 id=f"{candidate_id}:source",
-                storage_key=source_docx,
+                storage_key="pending",
                 content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                size_bytes=len(stored_data),
-                checksum=hashlib.sha256(stored_data).hexdigest(),
+                size_bytes=len(docx_bytes),
+                checksum=source_checksum,
                 purpose="template-source",
                 scan_status="validated",
             )
-            definition = candidate.definition.model_copy(update={"source_docx": source_docx})
+            definition = candidate.definition
             parsed_cover_labels = [f.label for f in definition.fields if f.location == "metadata"]
 
             from app.api.templates import _run_semantic_compile
             semantic_result = _run_semantic_compile(
-                stored_data,
+                docx_bytes,
                 store,
                 owner_user,
                 spec_text=spec_text,
@@ -906,8 +908,8 @@ def run_template_import_job(
                 template_id=candidate.template_id,
                 version=candidate.version,
                 definition=definition,
-                source_data=stored_data,
-                expected_source_sha256=source_asset.checksum,
+                source_data=docx_bytes,
+                expected_source_sha256=source_checksum,
             )
             candidate = candidate.model_copy(update={
                 "definition": definition,
@@ -925,7 +927,7 @@ def run_template_import_job(
 
             if options.get("run_sandbox", True):
                 paper, confirmation = _build_paper_for_sandbox(
-                    candidate, stored_path, scope["organization_context"],
+                    candidate, prepared_path, scope["organization_context"],
                 )
                 effective_layout_fn = layout_refresh_fn or make_server_layout_refresh_fn()
                 enable_llm = bool(options.get("enable_llm_repair", False))
@@ -956,7 +958,7 @@ def run_template_import_job(
 
                 sandbox_report = run_template_sandbox_repair(
                     paper,
-                    stored_path,
+                    prepared_path,
                     confirmation,
                     semantic_ir=initial_ir,
                     fact_bundle=fact_bundle,
@@ -995,8 +997,26 @@ def run_template_import_job(
                     dual_source_conflicts=spec_vs_master_conflicts,
                 )
 
+            # Persist the permanent source DOCX only after all processing stages succeed.
+            saved_source_name = save_template_source(docx_bytes, preserve_original=True)
+            stored_path = resolve_template_source(saved_source_name)
+            if stored_path is None:
+                return _fail("INVALID_SOURCE_DOCX", retryable=False)
+            stored_data = stored_path.read_bytes()
+            source_asset = source_asset.model_copy(update={
+                "storage_key": saved_source_name,
+                "size_bytes": len(stored_data),
+                "checksum": hashlib.sha256(stored_data).hexdigest(),
+            })
+            definition = candidate.definition.model_copy(update={"source_docx": saved_source_name})
+            candidate = candidate.model_copy(update={
+                "definition": definition,
+                "source_asset": source_asset,
+            })
+
             gap_dicts = [g for e in gap_entries if (g := _sanitize_gap_entry(e)) is not None]
             save_parsed_candidate(store, TEMPLATE_CANDIDATE_KIND, candidate, owner_user)
+            candidate_persisted = True
             record_capability_gaps(
                 store,
                 scope=scope,
@@ -1039,6 +1059,11 @@ def run_template_import_job(
             _cleanup_staged_inputs(job_id)
             return {"status": "succeeded", "candidate_id": candidate.candidate_id}
         finally:
+            if saved_source_name and not candidate_persisted:
+                try:
+                    delete_template_source(saved_source_name)
+                except Exception:
+                    LOGGER.warning("failed to remove orphan template source %s", saved_source_name, exc_info=True)
             shutil.rmtree(tmp_dir, ignore_errors=True)
     except Exception:
         LOGGER.exception("template.import job %s failed", job_id)
