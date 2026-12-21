@@ -14,6 +14,11 @@
       :busy="busy"
       :resolved-conflicts="resolvedConflicts"
       :caption-policy="captionPolicy"
+      :sandbox-report="effectiveSandboxReport"
+      :gap-entries="effectiveGapEntries"
+      :page-visual-assist="effectivePageVisualAssist"
+      :recommended-sample-placeholder-ids="effectiveRecommendedSamplePlaceholderIds"
+      :requires-teacher-confirmation="effectiveRequiresTeacherConfirmation"
       @update:chapter-policy-mode="chapterPolicyMode = $event"
       @update:confirmed-sample-placeholder-ids="confirmedSamplePlaceholderIds = $event"
       @update:semantic-ir="semanticIrOverride = $event"
@@ -127,7 +132,31 @@ import { computed, ref, watch } from 'vue'
 import { proposeWritingProfile, publishWritingProfile, prepareCandidateWritingProfile } from '../api'
 import { useI18n } from '../i18n'
 import SemanticImportEditor from './SemanticImportEditor.vue'
-const props = defineProps({ template: { type: Object, required: true }, dirty: Boolean, candidate: {type:Object,default:null} })
+const props = defineProps({
+  template: { type: Object, required: true },
+  dirty: Boolean,
+  candidate: { type: Object, default: null },
+  sandboxReport: { type: Object, default: null },
+  gapEntries: { type: Array, default: null },
+  pageVisualAssist: { type: Object, default: null },
+  recommendedSamplePlaceholderIds: { type: Array, default: null },
+  requiresTeacherConfirmation: { type: Boolean, default: null },
+})
+const effectiveSandboxReport = computed(() => props.sandboxReport ?? props.candidate?.sandbox_report ?? null)
+const effectiveGapEntries = computed(() => props.gapEntries ?? props.candidate?.gap_entries ?? [])
+const effectivePageVisualAssist = computed(() => props.pageVisualAssist ?? props.candidate?.page_visual_assist ?? null)
+const effectiveRecommendedSamplePlaceholderIds = computed(() => (
+  props.recommendedSamplePlaceholderIds
+  ?? props.candidate?.recommended_sample_placeholder_ids
+  ?? props.candidate?.definition?.extensions?.recommended_sample_placeholder_ids
+  ?? []
+))
+const effectiveRequiresTeacherConfirmation = computed(() => Boolean(
+  props.requiresTeacherConfirmation
+  ?? props.candidate?.requires_teacher_confirmation
+  ?? props.candidate?.definition?.extensions?.requires_teacher_confirmation
+  ?? false,
+))
 const emit = defineEmits(['published'])
 const { lang } = useI18n()
 const hasSemanticIr = computed(() => !!props.candidate?.definition?.extensions?.semantic_ir)

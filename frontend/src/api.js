@@ -1361,6 +1361,45 @@ export async function parseDocumentTemplate(file, specFile = null) {
   return postDocumentCandidate('/templates/parse', file, '解析 Word 模板失败', specFile)
 }
 
+export async function createTemplateImportJob(file, specFile = null, options = {}) {
+  const form = new FormData()
+  form.append('file', file, file.name)
+  if (specFile) form.append('spec_file', specFile, specFile.name)
+  form.append('run_sandbox', options.runSandbox === false ? 'false' : 'true')
+  form.append('enable_llm_repair', options.enableLlmRepair ? 'true' : 'false')
+  form.append('enable_visual_assist', options.enableVisualAssist ? 'true' : 'false')
+  if (options.templateName) form.append('template_name', String(options.templateName))
+  const resp = await api(`${API_BASE}/templates/import-jobs`, { method: 'POST', body: form })
+  if (!resp.ok) throw await responseError(resp, '创建模板导入任务失败')
+  return resp.json()
+}
+
+export async function fetchTemplateImportJob(jobId) {
+  const resp = await api(`${API_BASE}/templates/import-jobs/${encodeURIComponent(jobId)}`)
+  if (!resp.ok) throw await responseError(resp, '查询模板导入任务失败')
+  return resp.json()
+}
+
+export async function retryTemplateImportJob(jobId) {
+  const resp = await api(`${API_BASE}/templates/import-jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })
+  if (!resp.ok) throw await responseError(resp, '重试模板导入任务失败')
+  return resp.json()
+}
+
+export async function fetchTemplateCapabilityGaps(params = {}) {
+  const query = new URLSearchParams()
+  if (params.category) query.set('category', String(params.category))
+  if (params.severity) query.set('severity', String(params.severity))
+  if (params.days != null && params.days !== '') query.set('days', String(params.days))
+  if (params.limit != null && params.limit !== '') query.set('limit', String(params.limit))
+  if (params.orgId) query.set('org_id', String(params.orgId))
+  if (params.operatingUnitId) query.set('operating_unit_id', String(params.operatingUnitId))
+  const qs = query.toString()
+  const resp = await api(`${API_BASE}/templates/capability-gaps${qs ? `?${qs}` : ''}`)
+  if (!resp.ok) throw await responseError(resp, '获取能力缺口雷达失败')
+  return resp.json()
+}
+
 export async function getDocumentTemplateCandidates() {
   const resp = await api(`${API_BASE}/templates/parse/candidates`)
   if (!resp.ok) throw await responseError(resp, '获取模板解析候选失败')

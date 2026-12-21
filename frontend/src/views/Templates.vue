@@ -16,6 +16,81 @@
     </section>
 
     <div v-if="error" class="error-banner" role="alert">{{ error }}</div>
+    <div v-if="importNotice" class="import-notice-banner" data-test="import-sync-fallback-notice" role="status">{{ importNotice }}</div>
+
+    <section v-if="importJob" class="import-job-banner" :class="importJob.status" data-test="import-job-banner" aria-live="polite">
+      <div class="import-job-head">
+        <div>
+          <strong>{{ importJob.status === 'failed' ? t('templates.importJob.failedTitle') : t('templates.importJob.title') }}</strong>
+          <span class="import-job-stage" data-test="import-job-stage">{{ importJob.stage_label || importStageLabel(importJob.stage) }}</span>
+        </div>
+        <div class="import-job-actions">
+          <button
+            v-if="importJob.status === 'failed' && importJob.retryable"
+            type="button"
+            class="small primary"
+            data-test="import-job-retry"
+            :disabled="retryingJob"
+            @click="retryImportJob"
+          >{{ retryingJob ? t('templates.importJob.retrying') : t('templates.importJob.retry') }}</button>
+          <button
+            v-if="importJob.status === 'succeeded' && importResult"
+            type="button"
+            class="small primary"
+            data-test="import-job-open-preview"
+            @click="importOpen = true"
+          >{{ t('templates.importJob.viewPreview') }}</button>
+          <button
+            v-if="isJobActive"
+            type="button"
+            class="small"
+            data-test="import-job-stop"
+            @click="stopPolling"
+          >{{ t('templates.importJob.stopPolling') }}</button>
+          <button
+            v-else
+            type="button"
+            class="small"
+            data-test="import-job-dismiss"
+            @click="dismissImportJob"
+          >{{ t('templates.importJob.dismiss') }}</button>
+        </div>
+      </div>
+      <div class="import-progress-track" role="progressbar" :aria-valuenow="importJob.progress_pct ?? 0" aria-valuemin="0" aria-valuemax="100" :aria-label="t('templates.importJob.progressAria', { pct: importJob.progress_pct ?? 0 })">
+        <div class="import-progress-fill" :class="importJob.status" :style="{ width: `${Math.max(0, Math.min(100, importJob.progress_pct ?? 0))}%` }"></div>
+      </div>
+      <ol class="import-stage-steps" data-test="import-stage-steps">
+        <li v-for="step in IMPORT_STEPS" :key="step.key" :class="stepClass(step.key)">
+          {{ t(step.labelKey) }}
+        </li>
+      </ol>
+      <p v-if="importJob.status === 'failed' && importJob.error" class="import-job-error" data-test="import-job-error" role="alert">
+        {{ importJob.error.message || importJob.error.code || t('common.operationFailed') }}
+        <span v-if="!importJob.retryable"> · {{ t('templates.importJob.nonRetryable') }}</span>
+      </p>
+      <p v-if="importJob.status === 'succeeded' && importJob.requires_teacher_confirmation && importJob.recommended_sample_placeholder_ids?.length" class="import-job-placeholder-note" data-test="import-job-placeholder-note">
+        {{ t('templates.importJob.placeholderCount', { count: importJob.recommended_sample_placeholder_ids.length }) }}
+      </p>
+    </section>
+
+    <nav v-if="canManage" class="template-tabs" data-test="template-tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'templates'"
+        :class="['tab-btn', { active: activeTab === 'templates' }]"
+        data-test="tab-templates"
+        @click="activeTab = 'templates'"
+      >{{ t('templates.importJob.tabTemplates') }}</button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'gap-radar'"
+        :class="['tab-btn', { active: activeTab === 'gap-radar' }]"
+        data-test="tab-gap-radar"
+        @click="activeTab = 'gap-radar'"
+      >{{ t('templates.importJob.tabGapRadar') }}</button>
+    </nav>
 
     <BaseModal :open="importOpen" :title="t('templates.importPreview')" @close="importOpen = false"><section v-if="importResult" class="import-result">
       <div class="panel-heading">
@@ -65,6 +140,11 @@
       <WritingProfileConfirmation
         :template="candidateWritingTemplate"
         :candidate="importResult"
+        :sandbox-report="importSandboxReport"
+        :gap-entries="importGapEntries"
+        :page-visual-assist="importVisualAssist"
+        :recommended-sample-placeholder-ids="importRecommendedPlaceholders"
+        :requires-teacher-confirmation="importRequiresTeacherConfirm"
         :dirty="saving"
         @published="publishFromCandidate"
       />
@@ -77,7 +157,11 @@
       </div>
     </section></BaseModal>
 
-    <div class="template-layout">
+    <section v-if="canManage && activeTab === 'gap-radar'" class="panel" data-test="gap-radar-tab-panel">
+      <TemplateGapRadar />
+    </section>
+
+    <div v-else class="template-layout">
       <section class="panel template-list-panel">
         <div class="panel-heading">
           <div>
@@ -111,6 +195,10 @@
           <button v-if="importSpecFile" type="button" class="icon-action" data-test="template-spec-file-clear" :title="t('common.remove')" @click="clearImportSpec">
             <span class="material-symbols-outlined" aria-hidden="true">close</span>
           </button>
+          <label class="visual-assist-opt" :title="t('templates.importJob.visualAssistHint')">
+            <input v-model="enableVisualAssist" type="checkbox" data-test="template-visual-assist-toggle" :disabled="importing || isJobActive" />
+            <span>{{ t('templates.importJob.visualAssistToggle') }}</span>
+          </label>
         <button v-if="importResult" type="button" class="small" @click="importOpen = true">{{ t('templates.importPreview') }}</button></div>
         <div v-else class="readonly-note">
           <span class="material-symbols-outlined" aria-hidden="true">visibility</span>
@@ -183,9 +271,10 @@
 import BaseModal from '../components/base/BaseModal.vue'
 import WritingSpecificationPreview from '../components/WritingSpecificationPreview.vue'
 import WritingProfileConfirmation from '../components/WritingProfileConfirmation.vue'
+import TemplateGapRadar from '../components/TemplateGapRadar.vue'
 import ScreenDeck from '../components/ScreenDeck.vue'
 import ScreenCollection from '../components/ScreenCollection.vue'
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import AsyncState from '../components/AsyncState.vue'
@@ -193,6 +282,9 @@ import {
   fetchTemplates,
   deleteTemplateApi,
   parseDocumentTemplate,
+  createTemplateImportJob,
+  fetchTemplateImportJob,
+  retryTemplateImportJob,
   confirmDocumentTemplateCandidate,
   publishPaperTemplateFromCandidate,
   stripTemplateComments,
@@ -230,6 +322,147 @@ const stripResult = ref(null)
 const importInput = ref(null)
 const importSpecFile = ref(null)
 const importSpecInput = ref(null)
+const activeTab = ref('templates')
+const enableVisualAssist = ref(false)
+const importNotice = ref('')
+const importJob = ref(null)
+const retryingJob = ref(false)
+const importSandboxReport = ref(null)
+const importGapEntries = ref([])
+const importVisualAssist = ref(null)
+const importRecommendedPlaceholders = ref([])
+const importRequiresTeacherConfirm = ref(false)
+
+const POLL_INTERVAL_MS = 1200
+const IMPORT_STEPS = [
+  { key: 'queued', labelKey: 'templates.importJob.stageQueued', order: 0 },
+  { key: 'probing', labelKey: 'templates.importJob.stageProbing', order: 1 },
+  { key: 'compiling_ir', labelKey: 'templates.importJob.stageCompilingIr', order: 2 },
+  { key: 'sandbox_trial', labelKey: 'templates.importJob.stageSandboxTrial', order: 3 },
+  { key: 'repair', labelKey: 'templates.importJob.stageRepair', order: 4 },
+  { key: 'succeeded', labelKey: 'templates.importJob.stageSucceeded', order: 5 },
+]
+const STAGE_ORDER = {
+  queued: 0,
+  probing: 1,
+  compiling_ir: 2,
+  sandbox_trial: 3,
+  repair_round_1: 4,
+  repair_round_2: 4,
+  succeeded: 5,
+  failed: -1,
+}
+let pollTimer = null
+let unmounted = false
+
+const isJobActive = computed(() => importJob.value?.status === 'queued' || importJob.value?.status === 'running')
+
+function importStageLabel(stage) {
+  return ({
+    queued: t('templates.importJob.stageQueued'),
+    probing: t('templates.importJob.stageProbing'),
+    compiling_ir: t('templates.importJob.stageCompilingIr'),
+    sandbox_trial: t('templates.importJob.stageSandboxTrial'),
+    repair_round_1: t('templates.importJob.stageRepair1'),
+    repair_round_2: t('templates.importJob.stageRepair2'),
+    succeeded: t('templates.importJob.stageSucceeded'),
+    failed: t('templates.importJob.stageFailed'),
+  }[stage] || stage || '')
+}
+
+function stepClass(stepKey) {
+  const job = importJob.value
+  if (!job) return ''
+  const target = IMPORT_STEPS.find((s) => s.key === stepKey)?.order ?? 0
+  if (job.status === 'succeeded') return 'done'
+  if (job.status === 'failed') return 'pending'
+  const current = STAGE_ORDER[job.stage] ?? 0
+  if (target < current) return 'done'
+  if (target === current) return 'active'
+  return 'pending'
+}
+
+function clearPollTimer() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function stopPolling() {
+  clearPollTimer()
+  importing.value = false
+}
+
+function dismissImportJob() {
+  clearPollTimer()
+  importJob.value = null
+}
+
+function scheduleNextPoll(jobId) {
+  clearPollTimer()
+  if (unmounted) return
+  pollTimer = setTimeout(() => { pollImportJob(jobId) }, POLL_INTERVAL_MS)
+}
+
+function applyJobCompletion(data) {
+  importSandboxReport.value = data.sandbox_report || null
+  importGapEntries.value = Array.isArray(data.gap_entries) ? data.gap_entries : []
+  importVisualAssist.value = data.page_visual_assist || null
+  importRecommendedPlaceholders.value = Array.isArray(data.recommended_sample_placeholder_ids) ? data.recommended_sample_placeholder_ids : []
+  importRequiresTeacherConfirm.value = Boolean(data.requires_teacher_confirmation)
+  if (data.parse_result) {
+    importResult.value = data.parse_result
+    importOpen.value = true
+  }
+  importing.value = false
+}
+
+async function pollImportJob(jobId) {
+  if (unmounted || !jobId) return
+  try {
+    const data = await fetchTemplateImportJob(jobId)
+    if (unmounted) return
+    importJob.value = data
+    if (data.status === 'succeeded') {
+      clearPollTimer()
+      applyJobCompletion(data)
+      return
+    }
+    if (data.status === 'failed') {
+      clearPollTimer()
+      importing.value = false
+      return
+    }
+    scheduleNextPoll(jobId)
+  } catch (err) {
+    clearPollTimer()
+    importing.value = false
+    error.value = err?.message || t('common.operationFailed')
+  }
+}
+
+async function retryImportJob() {
+  const jobId = importJob.value?.job_id
+  if (!jobId || retryingJob.value) return
+  retryingJob.value = true
+  error.value = ''
+  try {
+    const queued = await retryTemplateImportJob(jobId)
+    importJob.value = { ...importJob.value, ...queued, status: queued.status || 'queued', stage: queued.stage || 'queued', progress_pct: queued.progress_pct ?? 0, error: null, retryable: false }
+    importing.value = true
+    scheduleNextPoll(queued.job_id || jobId)
+  } catch (err) {
+    error.value = err?.message || t('common.operationFailed')
+  } finally {
+    retryingJob.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  unmounted = true
+  clearPollTimer()
+})
 
 const STYLE_KEYS = {
   cover_title: 'templates.style.coverTitle', cover_meta: 'templates.style.coverMeta', abstract: 'section.abstract', english_abstract: 'section.englishAbstract',
@@ -274,16 +507,47 @@ async function onImportPick(e) {
   const f = e.target.files?.[0]
   e.target.value = ''
   if (!f) return
+  clearPollTimer()
   importing.value = true
   error.value = ''
+  importNotice.value = ''
   stripResult.value = null
   importFile.value = f
+  importSandboxReport.value = null
+  importGapEntries.value = []
+  importVisualAssist.value = null
+  importRecommendedPlaceholders.value = []
+  importRequiresTeacherConfirm.value = false
   try {
-    importResult.value = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
-    importOpen.value = true
+    const queued = await createTemplateImportJob(f, importSpecFile.value, {
+      runSandbox: true,
+      enableVisualAssist: enableVisualAssist.value,
+    })
+    importJob.value = {
+      job_id: queued.job_id,
+      status: queued.status || 'queued',
+      stage: queued.stage || 'queued',
+      stage_label: importStageLabel(queued.stage || 'queued'),
+      progress_pct: queued.progress_pct ?? 0,
+      created_at: queued.created_at || '',
+      error: null,
+      retryable: false,
+    }
+    scheduleNextPoll(queued.job_id)
   } catch (err) {
+    if (err?.status === 404 || err?.status === 405) {
+      importNotice.value = t('templates.importJob.syncFallbackNotice')
+      try {
+        importResult.value = importSpecFile.value ? await parseDocumentTemplate(f, importSpecFile.value) : await parseDocumentTemplate(f)
+        importOpen.value = true
+      } catch (syncErr) {
+        error.value = syncErr.message || t('common.operationFailed')
+      } finally {
+        importing.value = false
+      }
+      return
+    }
     error.value = err.message || t('common.operationFailed')
-  } finally {
     importing.value = false
   }
 }
@@ -319,6 +583,12 @@ async function publishFromCandidate(result) {
     importFile.value = null
     importSpecFile.value = null
     stripResult.value = null
+    importJob.value = null
+    importSandboxReport.value = null
+    importGapEntries.value = []
+    importVisualAssist.value = null
+    importRecommendedPlaceholders.value = []
+    importRequiresTeacherConfirm.value = false
     importOpen.value = false
     await loadTemplates()
     router.push('/templates/' + templateId + '/edit')
@@ -588,6 +858,141 @@ function alignLabel(a) { return t(`editor.${a}`) }
   margin-top: 5px;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.import-notice-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-container-low, #f8fafc);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+}
+
+.import-job-banner {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  display: grid;
+  gap: 10px;
+}
+
+.import-job-banner.failed {
+  border-color: var(--error, #b3261e);
+  background: var(--error-container, #fff1f0);
+}
+
+.import-job-banner.succeeded {
+  border-color: #16a34a;
+}
+
+.import-job-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.import-job-stage {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.import-job-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.import-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-variant, #e5e7eb);
+  overflow: hidden;
+}
+
+.import-progress-fill {
+  height: 100%;
+  background: var(--primary, #2563eb);
+  transition: width 0.25s ease;
+}
+
+.import-progress-fill.failed {
+  background: var(--error, #b3261e);
+}
+
+.import-progress-fill.succeeded {
+  background: #16a34a;
+}
+
+.import-stage-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 11px;
+  color: var(--on-surface-variant);
+}
+
+.import-stage-steps li.active {
+  color: var(--primary, #2563eb);
+  font-weight: 600;
+}
+
+.import-stage-steps li.done {
+  color: #166534;
+}
+
+.import-job-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--error, #991b1b);
+}
+
+.import-job-placeholder-note {
+  margin: 0;
+  font-size: 12px;
+  color: #92400e;
+}
+
+.template-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-btn {
+  padding: 8px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  color: var(--primary, #2563eb);
+  border-bottom-color: var(--primary, #2563eb);
+}
+
+.visual-assist-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  cursor: pointer;
 }
 
 @media (max-width: 900px) {

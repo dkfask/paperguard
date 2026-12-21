@@ -5,6 +5,10 @@ const api = vi.hoisted(() => ({
   fetchTemplates: vi.fn(),
   deleteTemplateApi: vi.fn(),
   parseDocumentTemplate: vi.fn(),
+  createTemplateImportJob: vi.fn(),
+  fetchTemplateImportJob: vi.fn(),
+  retryTemplateImportJob: vi.fn(),
+  fetchTemplateCapabilityGaps: vi.fn(),
   confirmDocumentTemplateCandidate: vi.fn(),
   publishPaperTemplateFromCandidate: vi.fn(),
   stripTemplateComments: vi.fn(),
@@ -85,6 +89,17 @@ describe('Templates', () => {
     api.fetchTemplates.mockResolvedValue([template])
     api.deleteTemplateApi.mockResolvedValue(undefined)
     api.parseDocumentTemplate.mockResolvedValue(templateCandidate())
+    // Simulate backend without /import-jobs so existing sync-parse regression tests exercise the fallback path.
+    const unavailable = new Error('not found')
+    unavailable.status = 404
+    api.createTemplateImportJob.mockRejectedValue(unavailable)
+    api.fetchTemplateImportJob.mockResolvedValue({ status: 'succeeded', stage: 'succeeded', progress_pct: 100 })
+    api.retryTemplateImportJob.mockResolvedValue({ status: 'queued', stage: 'queued', progress_pct: 0 })
+    api.fetchTemplateCapabilityGaps.mockResolvedValue({
+      scope: { org_id: '', operating_unit_id: null, days: 30 },
+      summary: { total_imports_analyzed: 0, imports_with_blockers: 0, total_gap_occurrences: 0, unique_gap_codes: 0, blocker_gap_codes: 0 },
+      items: [],
+    })
     api.confirmDocumentTemplateCandidate.mockImplementation(async candidate => ({ ...candidate, status: 'confirmed' }))
     api.publishPaperTemplateFromCandidate.mockResolvedValue({ template: { id: 'published-template' } })
   })
