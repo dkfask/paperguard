@@ -6,6 +6,7 @@ SQLite schema migrations and zero new dependencies.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -226,12 +227,44 @@ def user_can_access_template_jobs(user: dict[str, Any]) -> bool:
 
 def extract_actor_scope(user: dict[str, Any]) -> dict[str, Any]:
     """Extract canonical org_id, operating_unit_id, and optional tenant_id."""
-    ctx = dict(user.get("organization_context") or {})
+    raw_ctx = user.get("organization_context")
+    ctx = copy.deepcopy(raw_ctx) if isinstance(raw_ctx, dict) else {}
     org_id = str(ctx.get("school_id") or ctx.get("org_id") or "").strip()
     operating_unit_id = str(
         ctx.get("operating_unit_id") or ctx.get("college_id") or ctx.get("major_id") or ""
     ).strip()
-    tenant_id = str(user.get("tenant_id") or "").strip()
+    tenant_id = str(user.get("tenant_id") or ctx.get("tenant_id") or "").strip()
+    return {
+        "org_id": org_id,
+        "operating_unit_id": operating_unit_id,
+        "tenant_id": tenant_id,
+        "organization_context": ctx,
+    }
+
+
+def _captured_job_scope(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep-copied canonical tenant/org scope captured on a job record."""
+    raw_ctx = record.get("organization_context")
+    ctx = copy.deepcopy(raw_ctx) if isinstance(raw_ctx, dict) else {}
+    org_id = str(record.get("org_id") or ctx.get("school_id") or ctx.get("org_id") or "").strip()
+    operating_unit_id = str(
+        record.get("operating_unit_id")
+        or ctx.get("operating_unit_id")
+        or ctx.get("college_id")
+        or ctx.get("major_id")
+        or ""
+    ).strip()
+    tenant_id = str(record.get("tenant_id") or ctx.get("tenant_id") or "").strip()
+    if org_id and not str(ctx.get("school_id") or ctx.get("org_id") or "").strip():
+        ctx["school_id"] = org_id
+    if operating_unit_id and not str(
+        ctx.get("operating_unit_id") or ctx.get("college_id") or ctx.get("major_id") or ""
+    ).strip():
+        ctx["operating_unit_id"] = operating_unit_id
+    if tenant_id:
+        ctx["tenant_id"] = tenant_id
+    else:
+        ctx.pop("tenant_id", None)
     return {
         "org_id": org_id,
         "operating_unit_id": operating_unit_id,
@@ -621,6 +654,9 @@ def enqueue_template_import_job(
     cleanup_stale_staging_dirs()
     job_id = new_id("tpljob")
     scope = extract_actor_scope(manager)
+    captured_ctx = copy.deepcopy(scope["organization_context"])
+    if scope["tenant_id"]:
+        captured_ctx["tenant_id"] = scope["tenant_id"]
     meta = _write_staged_inputs(
         job_id,
         docx_bytes,
@@ -642,7 +678,8 @@ def enqueue_template_import_job(
         "org_id": scope["org_id"],
         "operating_unit_id": scope["operating_unit_id"],
         "tenant_id": scope["tenant_id"],
-        "organization_context": scope["organization_context"],
+        "membership_id": str(manager.get("membership_id") or "").strip(),
+        "organization_context": captured_ctx,
         "options": {
             "run_sandbox": bool(run_sandbox),
             "enable_llm_repair": bool(enable_llm_repair),
@@ -688,20 +725,33 @@ def enqueue_template_import_job(
     }
 
 
-def _reconstruct_owner_user(store: Store, record: dict[str, Any]) -> dict[str, Any]:
+def _reconstruct_owner_user(
+    store: Store,
+    record: dict[str, Any],
+    *,
+    scope: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    captured = scope if scope is not None else _captured_job_scope(record)
     owner_id = str(record.get("owner_id") or "")
     stored_user = store.get_user(owner_id) if owner_id else None
     if stored_user:
         user = dict(stored_user)
-        user.setdefault("organization_context", dict(record.get("organization_context") or {}))
-        return user
-    return {
-        "id": owner_id,
-        "role": str(record.get("owner_role") or "teacher"),
-        "status": "active",
-        "username": str(record.get("owner_username") or ""),
-        "organization_context": dict(record.get("organization_context") or {}),
-    }
+    else:
+        user = {
+            "id": owner_id,
+            "role": str(record.get("owner_role") or "teacher"),
+            "status": "active",
+            "username": str(record.get("owner_username") or ""),
+        }
+    # Always merge/override with the tenant and org scope captured at enqueue time
+    # so a missing or drifted persisted user record can never switch worker scope.
+    user["organization_context"] = copy.deepcopy(captured["organization_context"])
+    user["tenant_id"] = str(captured.get("tenant_id") or "")
+    user.pop("membership_id", None)
+    captured_membership_id = str(record.get("membership_id") or "").strip()
+    if user["tenant_id"] and captured_membership_id:
+        user["membership_id"] = captured_membership_id
+    return user
 
 
 def _extract_staged_spec_text(stage_dir: Path, meta: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
@@ -781,13 +831,8 @@ def run_template_import_job(
 
     options = dict(record.get("options") or {})
     meta = dict(record.get("source_meta") or {})
-    scope = {
-        "org_id": str(record.get("org_id") or ""),
-        "operating_unit_id": str(record.get("operating_unit_id") or ""),
-        "tenant_id": str(record.get("tenant_id") or ""),
-        "organization_context": dict(record.get("organization_context") or {}),
-    }
-    owner_user = _reconstruct_owner_user(store, record)
+    scope = _captured_job_scope(record)
+    owner_user = _reconstruct_owner_user(store, record, scope=scope)
     discovered_gaps: list[GapRadarEntry] = []
     fact_bundle = None
     admission_report: dict[str, Any] | None = None

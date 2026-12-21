@@ -626,3 +626,173 @@ def test_failed_import_after_save_template_source_removes_orphan_source_and_retr
         # Exactly 1 persisted source DOCX remains and 0 staging files remain.
         assert len(list(template_source_dir().glob("*.docx"))) == 1
         assert not stage_dir.exists()
+
+
+@pytest.mark.parametrize("mode", ["empty_persisted", "drifted_persisted"])
+def test_worker_preserves_captured_tenant_and_org_context(tmp_path: Path, monkeypatch, mode: str):
+    store = _env_store(tmp_path, monkeypatch)
+    enqueue_actor = {
+        "id": "teacher-tenant-a",
+        "username": "teacher-tenant-a",
+        "role": "teacher",
+        "status": "active",
+        "display_name": "Teacher A",
+        "tenant_id": "tenant-A",
+        "membership_id": "mem-a",
+        "organization_context": {"school_id": "org-a", "college_id": "ou-a1"},
+    }
+    enq = tij.enqueue_template_import_job(
+        store,
+        manager=enqueue_actor,
+        docx_bytes=_make_docx_bytes(include_omml=True),
+        filename="tenant_a_template.docx",
+        run_sandbox=False,
+    )
+    job_id = enq["job_id"]
+
+    # Persist the user record with either empty scope or drifted tenant-B/org-b scope.
+    store.save_user({
+        "id": "teacher-tenant-a",
+        "username": "teacher-tenant-a",
+        "password_hash": "hash",
+        "salt": "salt",
+        "role": "teacher",
+        "display_name": "Teacher A",
+        "status": "active",
+        "organization_context": (
+            {}
+            if mode == "empty_persisted"
+            else {"school_id": "org-b", "college_id": "ou-b1", "tenant_id": "tenant-B"}
+        ),
+        "created_at": "2026-12-21T00:00:00+00:00",
+    })
+
+    if mode == "drifted_persisted":
+        persisted_snapshot = {
+            "id": "teacher-tenant-a",
+            "username": "teacher-tenant-a",
+            "role": "teacher",
+            "status": "active",
+            "tenant_id": "tenant-B",
+            "membership_id": "mem-b",
+            "organization_context": {"school_id": "org-b", "college_id": "ou-b1", "tenant_id": "tenant-B"},
+        }
+        original_snapshot = {
+            **persisted_snapshot,
+            "organization_context": dict(persisted_snapshot["organization_context"]),
+        }
+        monkeypatch.setattr(store, "get_user", lambda uid: persisted_snapshot if uid == "teacher-tenant-a" else None)
+    else:
+        persisted_snapshot = None
+        original_snapshot = None
+
+    observed_compile_users: list[dict[str, Any]] = []
+    real_compile = templates_api._run_semantic_compile
+
+    def spy_compile(docx_bytes, s, manager, **kwargs):
+        observed_compile_users.append(dict(manager))
+        return real_compile(docx_bytes, s, manager, **kwargs)
+
+    observed_persist_users: list[dict[str, Any]] = []
+    real_save_candidate = tij.save_parsed_candidate
+
+    def spy_save_candidate(s, kind, candidate, manager):
+        observed_persist_users.append(dict(manager))
+        return real_save_candidate(s, kind, candidate, manager)
+
+    monkeypatch.setattr(templates_api, "_run_semantic_compile", spy_compile)
+    monkeypatch.setattr(tij, "save_parsed_candidate", spy_save_candidate)
+
+    result = tij.run_template_import_job(store, job_id)
+    assert result["status"] == "succeeded"
+    candidate_id = result["candidate_id"]
+
+    # Both semantic compilation and candidate persistence must see tenant-A & org-a/ou-a1.
+    assert len(observed_compile_users) == 1
+    assert len(observed_persist_users) == 1
+    for seen in (observed_compile_users[0], observed_persist_users[0]):
+        assert seen["tenant_id"] == "tenant-A"
+        assert seen["membership_id"] == "mem-a"
+        assert seen["organization_context"] == {
+            "school_id": "org-a",
+            "college_id": "ou-a1",
+            "tenant_id": "tenant-A",
+        }
+
+    # Cached/returned persisted user dict must never be mutated in place.
+    if persisted_snapshot is not None:
+        assert persisted_snapshot == original_snapshot
+
+    # Persisted candidate and recorded capability gap must stay strictly scoped to tenant-A/org-a/ou-a1.
+    cand_rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, candidate_id)
+    assert cand_rec is not None
+    assert cand_rec["organization_context"] == {
+        "school_id": "org-a",
+        "college_id": "ou-a1",
+        "tenant_id": "tenant-A",
+    }
+    gap_rec = store.get_workflow_record(tij.TEMPLATE_CAPABILITY_GAP_KIND, f"gap-{candidate_id}")
+    assert gap_rec is not None
+    assert gap_rec["tenant_id"] == "tenant-A"
+    assert gap_rec["org_id"] == "org-a"
+    assert gap_rec["operating_unit_id"] == "ou-a1"
+    assert gap_rec["organization_context"] == {
+        "school_id": "org-a",
+        "college_id": "ou-a1",
+        "tenant_id": "tenant-A",
+    }
+
+
+def test_worker_overrides_drifted_tenant_even_for_org_only_job(tmp_path: Path, monkeypatch):
+    store = _env_store(tmp_path, monkeypatch)
+    enqueue_actor = {
+        "id": "teacher-org-a",
+        "username": "teacher-org-a",
+        "role": "teacher",
+        "status": "active",
+        "display_name": "Teacher Org A",
+        "organization_context": {"school_id": "org-a", "college_id": "ou-a1"},
+    }
+    enq = tij.enqueue_template_import_job(
+        store,
+        manager=enqueue_actor,
+        docx_bytes=_make_docx_bytes(include_omml=True),
+        filename="org_a_only.docx",
+        run_sandbox=False,
+    )
+    job_id = enq["job_id"]
+
+    # Simulate persisted user later joining tenant-B/org-b.
+    monkeypatch.setattr(
+        store,
+        "get_user",
+        lambda uid: {
+            "id": "teacher-org-a",
+            "username": "teacher-org-a",
+            "role": "teacher",
+            "status": "active",
+            "tenant_id": "tenant-B",
+            "membership_id": "mem-b",
+            "organization_context": {"school_id": "org-b", "college_id": "ou-b1", "tenant_id": "tenant-B"},
+        } if uid == "teacher-org-a" else None,
+    )
+
+    seen_users: list[dict[str, Any]] = []
+    real_compile = templates_api._run_semantic_compile
+
+    def spy_compile(docx_bytes, s, manager, **kwargs):
+        seen_users.append(dict(manager))
+        return real_compile(docx_bytes, s, manager, **kwargs)
+
+    monkeypatch.setattr(templates_api, "_run_semantic_compile", spy_compile)
+
+    result = tij.run_template_import_job(store, job_id)
+    assert result["status"] == "succeeded"
+    assert len(seen_users) == 1
+    assert seen_users[0]["tenant_id"] == ""
+    assert "membership_id" not in seen_users[0]
+    assert seen_users[0]["organization_context"] == {"school_id": "org-a", "college_id": "ou-a1"}
+
+    cand_rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, result["candidate_id"])
+    assert cand_rec is not None
+    assert cand_rec["organization_context"] == {"school_id": "org-a", "college_id": "ou-a1"}
