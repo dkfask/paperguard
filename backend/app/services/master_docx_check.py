@@ -18,12 +18,15 @@ from app.models.project import BlockType
 from app.services.document_assets import resolve_document_image_path
 from app.services.docx_smartart import PARTS as SMARTART_PARTS, diagram_token, label_size, read_inline_smartart, read_package_part
 from app.services.digit_font_rules import BODY_KINDS, HEADING_KINDS, numbering_font_error
-from app.services.master_layout_anchors import block_bookmark_name, leading_blank_heading_blocks
+from app.services.master_layout_anchors import (
+    block_bookmark_name, block_requires_layout_bookmark, leading_blank_heading_blocks,
+    section_has_meaningful_content,
+)
 from app.services.references import (
     ReferenceInlineMappingError, has_multi_entry_reference_break, reference_block_text,
     reference_inline_runs, reference_number_for, uses_sequential_reference_numbering,
 )
-from app.services.master_docx_renderer import fit_image_dimensions_cm
+from app.services.master_docx_renderer import fit_image_dimensions_cm, preserved_declaration_nodes
 from app.services.source_template_profile import (
     verify_profile, digest, commentless_source, package_manifest, resolve_effective_headings,
 )
@@ -1314,6 +1317,7 @@ def inspect_master_output(data, project, template, source, report):
             expected_block_names = {
                 block_bookmark_name(block.id, role).casefold()
                 for section in project.sections for block in section.paragraphs
+                if block_requires_layout_bookmark(block)
                 for role in ("start", "end", "caption")
             }
             starts = root.findall(".//" + qn("w:bookmarkStart"))
@@ -1718,6 +1722,8 @@ def inspect_master_output(data, project, template, source, report):
                           and _generated_content_visible(heading_paragraphs[0], styles_root), heading["key"],
                           expected="heading visible in Word and web layout")
                 for block in section.paragraphs:
+                    if not block_requires_layout_bookmark(block):
+                        continue
                     content = get("pg-block:" + block.id)
                     nodes = content_nodes(content) if content is not None else []
                     first = last = caption = None
@@ -1979,6 +1985,21 @@ def inspect_master_output(data, project, template, source, report):
                     if together is not None:
                         check("heading_pagination", together, heading["key"],
                               expected="heading and following content start on the same Word page", actual=pages)
+                preserved_declaration = (
+                    preserved_declaration_nodes(source_root, profile, heading, source_headings=profile.get("headings", []))
+                    if heading["kind"] == "declaration" and not section_has_meaningful_content(blocks)
+                    else []
+                )
+                if preserved_declaration:
+                    def _xml_sig(node):
+                        return [node.tag, sorted(node.attrib.items()), node.text or "", [_xml_sig(c) for c in node]]
+
+                    actual_region_nodes = content_nodes(region)
+                    check("declaration_template_preserved",
+                          [_xml_sig(n) for n in actual_region_nodes] == [_xml_sig(n) for n in preserved_declaration],
+                          heading["key"],
+                          expected="static declaration template body preserved intact")
+                    continue
                 block_tags = [n.find(f"{qn('w:sdtPr')}/{qn('w:tag')}").get(qn("w:val")) if n.tag==qn("w:sdt") and n.find(f"{qn('w:sdtPr')}/{qn('w:tag')}") is not None else "" for n in content_nodes(region)]
                 check("block_order",block_tags==["pg-block:"+b.id for b in blocks.paragraphs],heading["key"])
                 maximum_width, maximum_height=heading["page_box_cm"]
