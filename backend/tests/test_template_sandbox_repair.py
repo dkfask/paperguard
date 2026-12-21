@@ -575,3 +575,37 @@ def test_extract_capability_gaps_is_strictly_pii_free(tmp_path: Path):
     assert any(g.gap_code == "source_equation_omml" for g in gaps)
     assert any(g.gap_code == "unconfirmed_sample_placeholder" for g in gaps)
     assert any(g.gap_code == "dual_source_conflict" for g in gaps)
+
+
+def test_shared_fixed_body_failure_does_not_spuriously_downgrade_dynamic_mode(tmp_path: Path):
+    source_path, _, _ = _build_synthetic_master(tmp_path)
+    bundle = build_template_fact_bundle(source_path.read_bytes())
+    ir = build_deterministic_fallback_ir(bundle)
+    assert ir.chapter_policy.mode == "dynamic_archetype"
+
+    scenarios = [
+        _build_scenario_result("normal", ["master.fixed_body_and_sections"]),
+        _build_scenario_result("stress", ["master.fixed_body_and_sections"]),
+        _build_scenario_result("dynamic_edit", ["master.fixed_body_and_sections"]),
+    ]
+    proposal, _, _ = tsr.propose_deterministic_patch(scenarios, bundle, ir)
+    assert not any(op.op == "set_chapter_policy_mode" for op in proposal.ops)
+
+
+def test_fixed_body_offline_notice_stays_strict_when_fixed_text_tampered(tmp_path: Path):
+    source_path, template, confirmation = _build_synthetic_master(tmp_path)
+    compiled = compile_profile(template, source_path, confirmation, actor="test")
+    profile = compiled.source_execution
+    tampered_bytes = b"PK\x03\x04not-matching"
+    assert tsr._fixed_body_only_pending_toc_refresh(tampered_bytes, source_path.read_bytes(), profile) is False
+    # Tampered fixed_body_and_sections stays a hard blocking failure!
+    blocking, notices = tsr._classify_report(
+        {"checks": [{"rule": "master.fixed_body_and_sections", "status": "fail", "object": "doc"}]},
+        output_bytes=tampered_bytes,
+        source_bytes=source_path.read_bytes(),
+        profile={**profile, "toc_active": True},
+        has_layout_runner=False,
+        layout_verification="skipped_no_runner",
+    )
+    assert [f.code for f in blocking] == ["master.fixed_body_and_sections"]
+    assert notices == []

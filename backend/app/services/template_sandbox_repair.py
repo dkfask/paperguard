@@ -768,12 +768,99 @@ def _new_parts_only_missing_receipt(output_bytes: bytes, source_bytes: bytes, pr
         return False
 
 
+def _fixed_body_only_pending_toc_refresh(
+    output_bytes: bytes,
+    source_bytes: bytes,
+    profile: dict[str, Any],
+    project: WritingProject | None = None,
+) -> bool:
+    """Return True ONLY when ``master.fixed_body_and_sections`` differs from
+    the expected protected hash strictly because offline rendering kept
+    ``pg-toc:placeholder`` and raw TOC field controls without LibreOffice."""
+    if not profile.get("toc_active"):
+        return False
+    try:
+        from app.core.extract.xml_utils import NS, load_part, qn
+        from app.services.office_layout import _remove_toc_field_controls
+        from app.services.source_template_profile import (
+            commentless_source,
+            digest,
+            freeze_protected_structure,
+            resolve_effective_headings,
+        )
+
+        expected_sha = profile.get("protected_document_sha256")
+        if project is not None:
+            effective_headings, structure_edited = resolve_effective_headings(profile, project)
+            if structure_edited:
+                clean_src = commentless_source(source_bytes)
+                with zipfile.ZipFile(io.BytesIO(clean_src)) as orig_zf:
+                    source_root = load_part(orig_zf, "word/document.xml")
+                    expected_sha = freeze_protected_structure(
+                        source_root,
+                        copy.deepcopy(profile),
+                        effective_headings=effective_headings,
+                        structure_edited=True,
+                        source_archive=orig_zf,
+                    )
+        if not expected_sha:
+            return False
+
+        with zipfile.ZipFile(io.BytesIO(output_bytes)) as out_zf:
+            root = load_part(out_zf, "word/document.xml")
+        if root is None:
+            return False
+        from app.services.master_layout_anchors import block_bookmark_name, block_requires_layout_bookmark
+        expected_block_names = {
+            block_bookmark_name(block.id, role).casefold()
+            for section in (project.sections if project is not None else [])
+            for block in section.paragraphs
+            if block_requires_layout_bookmark(block)
+            for role in ("start", "end", "caption")
+        }
+        generated_bm_ids = {
+            marker.get(qn("w:id"))
+            for marker in root.xpath(".//w:bookmarkStart", namespaces=NS)
+            if marker.get(qn("w:name"), "").casefold() in expected_block_names
+            and (marker.get(qn("w:id")) or "").isdigit()
+        }
+        for marker in root.xpath(".//w:bookmarkStart | .//w:bookmarkEnd", namespaces=NS):
+            if marker.get(qn("w:id")) in generated_bm_ids:
+                parent = marker.getparent()
+                if parent is not None:
+                    parent.remove(marker)
+        for content in root.xpath(
+            ".//w:sdt[starts-with(w:sdtPr/w:tag/@w:val,'pg-region:') "
+            "or starts-with(w:sdtPr/w:tag/@w:val,'pg-field:') "
+            "or starts-with(w:sdtPr/w:tag/@w:val,'pg-semantic-field:')]/w:sdtContent",
+            namespaces=NS,
+        ):
+            for child_el in list(content):
+                content.remove(child_el)
+        _remove_toc_field_controls(root.find(qn("w:body")), profile.get("toc_style_ids", []))
+        placeholders = root.xpath(".//w:sdt[w:sdtPr/w:tag/@w:val='pg-toc:placeholder']", namespaces=NS)
+        if not placeholders:
+            return False
+        for ph in placeholders:
+            parent = ph.getparent()
+            if parent is not None:
+                parent.remove(ph)
+
+        def structural(node):
+            return [node.tag, sorted(node.attrib.items()), node.text or "", [structural(c) for c in node]]
+
+        return digest(structural(root)) == expected_sha
+    except Exception:
+        return False
+
+
 def _classify_report(
     report: dict[str, Any],
     *,
     output_bytes: bytes,
     source_bytes: bytes,
     profile: dict[str, Any],
+    project: WritingProject | None = None,
     has_layout_runner: bool,
     layout_verification: Literal["verified", "failed", "skipped_no_runner"],
 ) -> tuple[list[SandboxCheckFailure], list[SandboxCheckFailure]]:
@@ -802,6 +889,7 @@ def _classify_report(
             and (
                 (rule in _LAYOUT_RECEIPT_RULES and (toc_active or has_cover_pagination))
                 or (rule == "master.new_parts" and _new_parts_only_missing_receipt(output_bytes, source_bytes, profile))
+                or (rule == "master.fixed_body_and_sections" and _fixed_body_only_pending_toc_refresh(output_bytes, source_bytes, profile, project))
             )
         )
         if is_offline_layout_notice:
@@ -920,6 +1008,7 @@ def run_scenario_trials(
                         output_bytes=rendered_bytes,
                         source_bytes=source_bytes,
                         profile=profile,
+                        project=project,
                         has_layout_runner=layout_refresh_fn is not None,
                         layout_verification=layout_verification,
                     )
@@ -1260,17 +1349,15 @@ def propose_deterministic_patch(
                 ))
 
     # 4. Dynamic chapter archetype failure -> safe downgrade to fixed mode.
-    # Only downgrade when dynamic_edit actually exhibits a distinct failure,
-    # never merely because all scenarios failed with the same environment/render error.
+    # Only downgrade when dynamic_edit exhibits a failure code not already
+    # shared by normal (dropping dynamic_edit must never mask shared failures).
     normal_codes = {
         f.code for s in scenarios if s.scenario == "normal" for f in s.blocking_failures
     }
     dynamic_codes = {
         f.code for s in scenarios if s.scenario == "dynamic_edit" for f in s.blocking_failures
     }
-    dynamic_only_failure = bool(dynamic_codes) and not (
-        dynamic_codes == {"sandbox.render_error"} and "sandbox.render_error" in normal_codes
-    )
+    dynamic_only_failure = bool(dynamic_codes) and not (dynamic_codes <= normal_codes)
     if dynamic_only_failure and current_ir.chapter_policy.mode == "dynamic_archetype" and len(ops) < MAX_PATCH_OPS:
         ops.append(SetChapterPolicyModeOp(
             op="set_chapter_policy_mode",
