@@ -859,7 +859,10 @@ def run_scenario_trials(
                     )
                     out_path = tmp_root / f"{pid}.docx"
                     try:
-                        render_master_docx(project, template, str(out_path), source_path=str(source_path))
+                        render_master_docx(
+                            project, template, str(out_path), source_path=str(source_path),
+                            skip_layout_refresh=True,
+                        )
                         rendered_bytes = out_path.read_bytes()
                     except Exception as exc:
                         results.append(ScenarioTrialResult(
@@ -1690,6 +1693,7 @@ def run_template_sandbox_repair(
     visual_max_pages: int = MAX_VISUAL_PAGES,
     admission_report: dict[str, Any] | None = None,
     dual_source_conflicts: list[Any] | None = None,
+    on_stage: Callable[[str, int, str], None] | None = None,
 ) -> SandboxRepairReport:
     """Compile a candidate template, run multi-scenario trials, and perform
     at most 2 strictly monotonic, grounded IRPatch repair rounds."""
@@ -1729,6 +1733,8 @@ def run_template_sandbox_repair(
         allow_auto_confirm_sample_placeholders=allow_auto_confirm_sample_placeholders,
         fact_bundle=bundle,
     )
+    if on_stage is not None:
+        on_stage("sandbox_trial", 65, "正在执行多场景沙盒试填")
     if compiled is not None:
         initial_scenarios = run_scenario_trials(compiled, source_path, layout_refresh_fn=layout_refresh_fn)
     else:
@@ -1766,6 +1772,10 @@ def run_template_sandbox_repair(
     else:
         repair_status = "unrepaired"
         for round_index in range(1, clamped_rounds + 1):
+            if on_stage is not None:
+                stage_name = f"repair_round_{round_index}"
+                pct = 80 if round_index == 1 else 90
+                on_stage(stage_name, pct, f"正在执行第 {round_index} 轮受限自动修复")
             before_failures = _collect_blocking_failures(current_scenarios)
             before_count = len(before_failures)
             before_codes = sorted({f.code for f in before_failures})

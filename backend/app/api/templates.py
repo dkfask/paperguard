@@ -8,7 +8,7 @@ import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict
@@ -205,6 +205,133 @@ def assess_template_before_save(
         # round trip; an edited payload is always assessed as submitted.
         payload = existing
     return template_admission(payload)
+
+
+def require_template_job_actor(user: dict = Depends(current_user)) -> dict:
+    """Allow authenticated managers/admins/active teachers; deny students (403)."""
+    from app.services.template_import_jobs import user_can_access_template_jobs
+
+    if not user_can_access_template_jobs(user):
+        raise HTTPException(status_code=403, detail="仅教师/管理员可访问模板导入任务与能力缺口雷达")
+    return user
+
+
+@router.get("/capability-gaps")
+def get_template_capability_gaps(
+    org_id: str | None = Query(default=None),
+    operating_unit_id: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
+    days: int = Query(default=30, ge=1, le=365),
+    limit: int = Query(default=50, ge=1, le=200),
+    actor: dict = Depends(require_template_job_actor),
+    store: Store = Depends(get_store),
+) -> dict:
+    """Tenant-scoped, strictly PII-free template capability gap radar."""
+    from app.services.template_import_jobs import query_capability_gaps
+
+    if severity is not None and severity not in {"blocker", "warning", "info"}:
+        raise HTTPException(status_code=400, detail="severity 仅支持 blocker、warning 或 info")
+    return query_capability_gaps(
+        store,
+        user=actor,
+        org_id=org_id,
+        operating_unit_id=operating_unit_id,
+        category=category,
+        severity=severity,  # type: ignore[arg-type]
+        days=days,
+        limit=limit,
+    )
+
+
+@router.post("/import-jobs", status_code=202)
+async def create_template_import_job(
+    file: UploadFile = File(...),
+    spec_file: UploadFile | None = File(default=None),
+    run_sandbox: bool = Form(default=True),
+    enable_llm_repair: bool = Form(default=False),
+    enable_visual_assist: bool = Form(default=False),
+    template_name: str = Form(default=""),
+    actor: dict = Depends(require_template_job_actor),
+    store: Store = Depends(get_store),
+) -> dict:
+    """Validate uploaded template bytes and enqueue an async ``template.import`` job."""
+    from app.services.template_import_jobs import enqueue_template_import_job
+    from app.services.spec_engine import GENERIC_SPEC_IMPORT_EXTENSIONS
+
+    filename = Path(file.filename or "").name
+    suffix = Path(filename).suffix.lower()
+    if not filename or suffix not in _WORD_TEMPLATE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="只支持 .doc 或 .docx 文件")
+    docx_bytes = read_limited(file, IMPORT_MAX_BYTES)
+    if not docx_bytes:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if suffix == ".docx":
+        try:
+            validate_docx_bytes(docx_bytes)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无效或损坏的 DOCX 文件: {exc}") from exc
+
+    spec_bytes: bytes | None = None
+    spec_filename = ""
+    if spec_file is not None and (spec_file.filename or "").strip():
+        spec_filename = Path(spec_file.filename or "").name
+        spec_suffix = Path(spec_filename).suffix.lower()
+        if spec_suffix not in GENERIC_SPEC_IMPORT_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="规范文档只支持 .doc、.docx、.pdf、.md、.markdown 或 .txt 文件",
+            )
+        spec_bytes = read_limited(spec_file, IMPORT_MAX_BYTES)
+        if not spec_bytes:
+            raise HTTPException(status_code=400, detail="规范文档内容为空")
+
+    return enqueue_template_import_job(
+        store,
+        manager=actor,
+        docx_bytes=docx_bytes,
+        filename=filename,
+        spec_bytes=spec_bytes,
+        spec_filename=spec_filename,
+        run_sandbox=run_sandbox,
+        enable_llm_repair=enable_llm_repair,
+        enable_visual_assist=enable_visual_assist,
+        template_name=template_name,
+    )
+
+
+@router.get("/import-jobs/{job_id}")
+def get_template_import_job(
+    job_id: str,
+    actor: dict = Depends(require_template_job_actor),
+    store: Store = Depends(get_store),
+) -> dict:
+    """Return status, stage progress, and (when succeeded) candidate/sandbox/gap payload."""
+    from app.services.template_import_jobs import (
+        JOB_ID_RE,
+        TEMPLATE_IMPORT_JOB_RECORD_KIND,
+        project_import_job,
+        record_in_actor_scope,
+    )
+
+    if not JOB_ID_RE.fullmatch(str(job_id or "")):
+        raise HTTPException(status_code=404, detail="导入任务不存在")
+    record = store.get_workflow_record(TEMPLATE_IMPORT_JOB_RECORD_KIND, job_id)
+    if record is None or not record_in_actor_scope(store, actor, record):
+        raise HTTPException(status_code=404, detail="导入任务不存在")
+    return project_import_job(record)
+
+
+@router.post("/import-jobs/{job_id}/retry")
+def retry_template_import_job_endpoint(
+    job_id: str,
+    actor: dict = Depends(require_template_job_actor),
+    store: Store = Depends(get_store),
+) -> dict:
+    """Retry a failed, retryable ``template.import`` job within actor scope."""
+    from app.services.template_import_jobs import retry_template_import_job
+
+    return retry_template_import_job(store, job_id, actor)
 
 
 @router.get("/{tpl_id}")
@@ -492,6 +619,35 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
             "created_at": _now(),
         })
         save_parsed_candidate(store, TEMPLATE_CANDIDATE_KIND, candidate, manager)
+        # Best-effort PII-free capability gap recording for sync parse too.
+        try:
+            from app.services.template_fact_bundle import build_template_fact_bundle
+            from app.services.template_import_jobs import extract_actor_scope, record_capability_gaps
+            from app.services.template_llm_compiler import TemplateSemanticIR
+            from app.services.template_sandbox_repair import extract_capability_gaps
+
+            _bundle = build_template_fact_bundle(stored_data)
+            _ir = (
+                TemplateSemanticIR.model_validate(semantic_result["semantic_ir"])
+                if semantic_result.get("semantic_ir") else None
+            )
+            _gaps = extract_capability_gaps(
+                fact_bundle=_bundle,
+                semantic_ir=_ir,
+                admission_report=candidate.admission_assessment,
+                dual_source_conflicts=semantic_result.get("spec_vs_master_conflicts") or None,
+            )
+            if _gaps:
+                record_capability_gaps(
+                    store,
+                    scope=extract_actor_scope(manager),
+                    source_ref_id=candidate_id,
+                    gap_entries=_gaps,
+                    template_mode="sync_parse",
+                    owner_id=str(manager.get("id") or ""),
+                )
+        except Exception:
+            pass
         return candidate
     except HTTPException:
         raise
@@ -876,6 +1032,20 @@ def confirm_docx_template_candidate(candidate: TemplateParseCandidate,
             prepared = TemplateParseCandidate.model_validate(record.get("candidate") or {})
             if bound.definition.model_dump(mode="json") == prepared.definition.model_dump(mode="json"):
                 bound = bound.model_copy(update={"definition": prepared.definition})
+        # Preserve server-owned sandbox_summary (compact, PII-free) without
+        # weakening any confirmation or admission gate.
+        persisted_ext = ((record.get("candidate") or {}).get("definition") or {}).get("extensions") or {}
+        if persisted_ext.get("sandbox_summary"):
+            from app.services.template_import_jobs import compact_sandbox_summary
+            summary = compact_sandbox_summary(persisted_ext.get("sandbox_summary"))
+            if summary is None and isinstance(persisted_ext.get("sandbox_summary"), dict):
+                summary = dict(persisted_ext["sandbox_summary"])
+            if summary is not None:
+                bound = bound.model_copy(update={
+                    "definition": bound.definition.model_copy(update={
+                        "extensions": {**bound.definition.extensions, "sandbox_summary": summary},
+                    }),
+                })
         bound = _refresh_candidate_admission(bound)
         admission = bound.admission_assessment
         if admission.get("blockers"):
