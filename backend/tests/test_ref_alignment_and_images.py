@@ -302,6 +302,7 @@ def test_project_image_upload_rejects_webp_and_accepts_png(tmp_path, monkeypatch
     )
     store.save_project(proj)
 
+    overrides = dict(app.dependency_overrides)
     app.dependency_overrides[current_user] = lambda: user
     app.dependency_overrides[projects_api.get_store] = lambda: store
     monkeypatch.setattr(projects_api, "get_store", lambda: store)
@@ -343,5 +344,5 @@ def test_project_image_upload_rejects_webp_and_accepts_png(tmp_path, monkeypatch
         ]
         assert len({p["id"] for p in ref_sec["paragraphs"]}) == 3
     finally:
-        app.dependency_overrides.pop(current_user, None)
-        app.dependency_overrides.pop(projects_api.get_store, None)
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(overrides)
