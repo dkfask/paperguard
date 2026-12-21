@@ -420,12 +420,38 @@ def update_section(proj_id: str, section_key: str, req: UpdateSectionRequest,
                 ids = [str(block.get("id", "")) for block in req.paragraphs]
                 if len(ids) != len(set(ids)):
                     raise HTTPException(status_code=422, detail="章节内容块 ID 存在重复")
+                is_ref_section = sec.type == SectionType.REFERENCES.value or sec.key == "references"
+                if is_ref_section:
+                    from app.services.references import has_multi_entry_reference_break, split_multi_entry_reference_text
+                    expanded_raw: list[dict] = []
+                    used_ids = set(ids)
+                    for p in req.paragraphs:
+                        if str(p.get("type", "paragraph")) == "paragraph" and has_multi_entry_reference_break(str(p.get("text", ""))):
+                            if p.get("reference") is not None or p.get("inline_runs") or p.get("reference_number") is not None:
+                                raise HTTPException(status_code=422, detail="每条参考文献必须作为独立条目保存，请使用“批量粘贴”拆分多条文献")
+                            parts = split_multi_entry_reference_text(str(p.get("text", "")))
+                            base_id = str(p.get("id", "")) or f"ref-{uuid.uuid4().hex[:8]}"
+                            for part_idx, part_text in enumerate(parts):
+                                if part_idx == 0:
+                                    item_id = base_id
+                                else:
+                                    seq = part_idx + 1
+                                    item_id = f"{base_id}-{seq}"
+                                    while item_id in used_ids:
+                                        seq += 1
+                                        item_id = f"{base_id}-{seq}"
+                                    used_ids.add(item_id)
+                                expanded_raw.append({**p, "id": item_id, "text": part_text})
+                        else:
+                            expanded_raw.append(p)
+                else:
+                    expanded_raw = req.paragraphs
                 parsed = [
                     _parse_par(
                         p, proj.id, existing.get(str(p.get("id", ""))), actor_id=user["id"],
-                        reference_section=sec.type == SectionType.REFERENCES.value or sec.key == "references",
+                        reference_section=is_ref_section,
                     )
-                    for p in req.paragraphs
+                    for p in expanded_raw
                 ]
                 if (proj.template_snapshot or {}).get("source_execution") and sec.type in {"keywords","english_keywords"} and (len(parsed)!=1 or parsed[0].type.value!="paragraph" or '\n' in parsed[0].text or parsed[0].inline_runs):
                     raise HTTPException(status_code=422,detail="关键词区域只接受一段关键词文字")
@@ -633,8 +659,10 @@ async def upload_image(proj_id: str, file: UploadFile = File(...),
         raise HTTPException(status_code=404, detail="项目不存在")
     _ensure_access(proj, user, store, write=True)
     data = file.file.read(IMAGE_MAX_BYTES + 1)
-    kind = validate_image(data, file.filename)
-    ext = {"jpeg": ".jpg", "png": ".png", "gif": ".gif", "webp": ".webp"}[kind]
+    kind = validate_image(data, file.filename, require_docx_compatible=True)
+    ext = {"jpeg": ".jpg", "png": ".png", "gif": ".gif"}.get(kind)
+    if ext is None:
+        raise HTTPException(status_code=400, detail="论文图片仅支持 PNG/JPEG/GIF")
     fname = f"{proj_id}-{uuid.uuid4().hex[:8]}{ext}"
     dest = document_upload_dir() / fname
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -250,6 +250,28 @@ describe('ReferencesEditor', () => {
     wrapper.unmount()
   })
 
+  it('routes multiline multi-entry legacy paste and input into the paste splitter instead of storing one merged entry', async () => {
+    const paragraphs = [{ id: 'legacy-1', type: 'paragraph', text: '[1] 单条原文[J]. 期刊, 2025.' }]
+    const wrapper = mount(ReferencesEditor, { props: { paragraphs } })
+    const textarea = wrapper.get('.reference-card textarea')
+    const multiText = '[1] 第一条[J]. 期刊, 2025.\n[2] 第二条[J]. 期刊, 2024.'
+
+    await textarea.trigger('paste', {
+      clipboardData: { getData: () => multiText },
+    })
+    expect(paragraphs[0].text).toBe('[1] 单条原文[J]. 期刊, 2025.')
+    expect(wrapper.get('[data-test="reference-paste-input"]').element.value).toBe(multiText)
+    expect(wrapper.findAll('.reference-paste-preview li')).toHaveLength(2)
+    expect(wrapper.get('[role="alert"]').text()).toContain('writer.referenceUsePasteSplitter')
+    expect(wrapper.emitted('change')).toBeUndefined()
+
+    await textarea.setValue(multiText)
+    expect(paragraphs[0].text).toBe('[1] 单条原文[J]. 期刊, 2025.')
+    expect(textarea.element.value).toBe('[1] 单条原文[J]. 期刊, 2025.')
+    expect(wrapper.emitted('change')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('requires an explicit publication-year confirmation and invalidates it after edits', async () => {
     const paragraphs = [{ id: 'ref', type: 'paragraph', text: '', reference: {
       kind: 'journal', title: '论文题名', year: '2024', year_fact: null,
