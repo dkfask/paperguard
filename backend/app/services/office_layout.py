@@ -85,26 +85,169 @@ def _environment():
     return env
 
 
-def _office_roundtrip(input_path: Path, directory: Path, *, named_destinations: bool = False):
-    converter = os.environ.get("PAPERGUARD_SOFFICE_PATH") or shutil.which("soffice") or shutil.which("libreoffice")
-    java = os.environ.get("PAPERGUARD_JAVA_PATH") or shutil.which("java")
-    jar = Path(os.environ.get("PAPERGUARD_OFFICE_JAR","/app/office/libreoffice.jar"))
-    dependency = json.loads(DEPENDENCY.read_text())
-    if not converter or not java or not jar.is_file():
-        raise ProfileError("后台目录排版组件未就绪，请配置 LibreOffice、Java 17 及已校验的排版依赖")
-    if hashlib.sha256(jar.read_bytes()).hexdigest() != dependency["sha256"]:
-        raise ProfileError("后台排版依赖摘要不符，已拒绝执行")
-    directory.mkdir(parents=True,exist_ok=True)
-    profile = directory/"profile";profile.mkdir(mode=0o700)
+def _find_converter() -> str | None:
+    configured = os.environ.get("PAPERGUARD_SOFFICE_PATH", "").strip()
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return shutil.which(configured)
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def _write_office_profile_registry(profile: Path, *, named_destinations: bool, disable_macros: bool = False) -> None:
+    items: list[str] = []
     if named_destinations:
-        user_profile = profile / "user"
-        user_profile.mkdir(mode=0o700)
-        (user_profile / "registrymodifications.xcu").write_text(
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<oor:items xmlns:oor="http://openoffice.org/2001/registry">'
+        items.append(
             '<item oor:path="/org.openoffice.Office.Common/Filter/PDF/Export">'
             '<prop oor:name="ExportBookmarksToPDFDestination" oor:op="fuse">'
-            '<value>true</value></prop></item></oor:items>', encoding="utf-8")
+            '<value>true</value></prop></item>'
+        )
+    if disable_macros:
+        items.append(
+            '<item oor:path="/org.openoffice.Office.Common/Security/Scripting">'
+            '<prop oor:name="DisableMacrosExecution" oor:op="fuse">'
+            '<value>true</value></prop></item>'
+        )
+    if not items:
+        return
+    user_profile = profile / "user"
+    user_profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (user_profile / "registrymodifications.xcu").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<oor:items xmlns:oor="http://openoffice.org/2001/registry">'
+        + "".join(items)
+        + "</oor:items>",
+        encoding="utf-8",
+    )
+
+
+def _run_headless_convert(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    log,
+    timeout: float,
+) -> int:
+    process = subprocess.Popen(
+        command,
+        stdout=log,
+        stderr=log,
+        env=env,
+        start_new_session=True,
+        umask=0o077,
+    )
+    try:
+        return process.wait(timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        check_export_budget()
+        raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def _native_headless_roundtrip(
+    converter: str,
+    input_path: Path,
+    directory: Path,
+    *,
+    named_destinations: bool = False,
+) -> str:
+    """Run deterministic LibreOffice headless conversions without Java/UNO JAR."""
+    directory.mkdir(parents=True, exist_ok=True)
+    profile = directory / "profile"
+    profile.mkdir(mode=0o700)
+    _write_office_profile_registry(profile, named_destinations=named_destinations, disable_macros=True)
+    source = input_path.resolve()
+    environment = _environment()
+    base_cmd = [
+        converter,
+        "--headless",
+        "--nologo",
+        "--nodefault",
+        "--nolockcheck",
+        "--norestore",
+        f"-env:UserInstallation={profile.resolve().as_uri()}",
+    ]
+    before_dir = directory / "before-out"
+    roundtrip_dir = directory / "docx-out"
+    after_dir = directory / "after-out"
+    for sub in (before_dir, roundtrip_dir, after_dir):
+        sub.mkdir(mode=0o700)
+    before_pdf = directory / "before.pdf"
+    updated_docx = directory / "updated.docx"
+    after_pdf = directory / "after.pdf"
+
+    check_export_budget()
+    try:
+        with (directory / "office.log").open("wb") as log:
+            rc = _run_headless_convert(
+                [*base_cmd, "--convert-to", "pdf", "--outdir", str(before_dir), str(source)],
+                env=environment,
+                log=log,
+                timeout=remaining_export_seconds(120),
+            )
+            check_export_budget()
+            produced_before = before_dir / f"{source.stem}.pdf"
+            if rc != 0 or not produced_before.is_file() or produced_before.stat().st_size <= 0:
+                raise ProfileError("原生 LibreOffice 首次 PDF 排版失败，未提供未经验证的文件")
+            shutil.move(str(produced_before), str(before_pdf))
+
+            rc = _run_headless_convert(
+                [*base_cmd, "--convert-to", "docx", "--outdir", str(roundtrip_dir), str(source)],
+                env=environment,
+                log=log,
+                timeout=remaining_export_seconds(120),
+            )
+            check_export_budget()
+            produced_docx = roundtrip_dir / f"{source.stem}.docx"
+            if rc != 0 or not produced_docx.is_file() or produced_docx.stat().st_size <= 0:
+                raise ProfileError("原生 LibreOffice 文档回写失败，未提供未经验证的文件")
+            shutil.move(str(produced_docx), str(updated_docx))
+
+            rc = _run_headless_convert(
+                [*base_cmd, "--convert-to", "pdf", "--outdir", str(after_dir), str(updated_docx)],
+                env=environment,
+                log=log,
+                timeout=remaining_export_seconds(120),
+            )
+            check_export_budget()
+            produced_after = after_dir / f"{updated_docx.stem}.pdf"
+            if rc != 0 or not produced_after.is_file() or produced_after.stat().st_size <= 0:
+                raise ProfileError("原生 LibreOffice 复核 PDF 排版失败，未提供未经验证的文件")
+            shutil.move(str(produced_after), str(after_pdf))
+    except OSError as exc:
+        check_export_budget()
+        raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
+
+    if not all(path.is_file() and path.stat().st_size > 0 for path in (before_pdf, after_pdf, updated_docx)):
+        raise ProfileError("排版组件未能完成目录刷新，未提供未经验证的文件")
+    return "native_headless"
+
+
+def _office_roundtrip(input_path: Path, directory: Path, *, named_destinations: bool = False) -> str:
+    converter = _find_converter()
+    java = os.environ.get("PAPERGUARD_JAVA_PATH") or shutil.which("java")
+    jar = Path(os.environ.get("PAPERGUARD_OFFICE_JAR","/app/office/libreoffice.jar"))
+    if not converter:
+        raise ProfileError("后台目录排版组件未就绪，请配置 LibreOffice、Java 17 及已校验的排版依赖")
+    if jar.is_file():
+        dependency = json.loads(DEPENDENCY.read_text())
+        if hashlib.sha256(jar.read_bytes()).hexdigest() != dependency["sha256"]:
+            raise ProfileError("后台排版依赖摘要不符，已拒绝执行")
+        if not java:
+            return _native_headless_roundtrip(converter, input_path, directory, named_destinations=named_destinations)
+    else:
+        return _native_headless_roundtrip(converter, input_path, directory, named_destinations=named_destinations)
+    directory.mkdir(parents=True,exist_ok=True)
+    profile = directory/"profile";profile.mkdir(mode=0o700)
+    _write_office_profile_registry(profile, named_destinations=named_destinations)
     name = "pg_"+uuid.uuid4().hex
     environment = _environment()
     check_export_budget()
@@ -146,6 +289,7 @@ def _office_roundtrip(input_path: Path, directory: Path, *, named_destinations: 
                     os.killpg(process.pid,signal.SIGKILL);process.wait()
             if pipe is not None and pipe.exists() and pipe.stat().st_uid==os.getuid():
                 pipe.unlink()
+    return "uno_java"
 
 
 def _pdf_state(path: Path):

@@ -12,7 +12,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from app.db import Store
-from app.services.document_access import document_context_visible
+from app.services.access_service import visible_organization_ids
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -25,20 +25,96 @@ class CandidateBindingError(ValueError):
     """Raised when a candidate is missing, out of scope, or not confirmed."""
 
 
+def _extract_candidate_scope(
+    mapping: dict[str, Any],
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_ctx = context if isinstance(context, dict) else mapping.get("organization_context")
+    ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+    org_id = str(mapping.get("org_id") or ctx.get("school_id") or ctx.get("org_id") or "").strip()
+    operating_unit_id = str(
+        mapping.get("operating_unit_id")
+        or ctx.get("operating_unit_id")
+        or ctx.get("college_id")
+        or ctx.get("major_id")
+        or ""
+    ).strip()
+    tenant_id = str(mapping.get("tenant_id") or ctx.get("tenant_id") or "").strip()
+    return {
+        "org_id": org_id,
+        "operating_unit_id": operating_unit_id,
+        "tenant_id": tenant_id,
+        "organization_context": ctx,
+    }
+
+
+def _is_unscoped_platform_admin(manager: dict[str, Any]) -> bool:
+    role = str(manager.get("role") or "")
+    if role not in {"admin", "platform_admin"}:
+        return False
+    scope = _extract_candidate_scope(manager, manager.get("organization_context"))
+    return not scope["org_id"] and not scope["operating_unit_id"] and not scope["tenant_id"]
+
+
 def _candidate_visible(store: Store, record: dict[str, Any], manager: dict[str, Any]) -> bool:
+    """Strict fail-closed candidate visibility matching template_import_jobs scoping.
+
+    - ``personal`` candidates are visible strictly to their non-empty owner
+      (and must match ``tenant_id`` when either side is tenant-bound).
+    - Only a distinct non-org-bound, non-tenant-bound platform admin
+      (``role`` in ``admin`` / ``platform_admin`` with no org, operating unit,
+      or tenant binding) may view cross-organization shared candidates.
+    - Org-scoped ``admin``, ``school_admin``, ``college_admin``, and ``teacher``
+      actors can never read or mutate another organization's or tenant's candidate.
+    """
+    actor_id = str(manager.get("id") or "")
+    owner_id = str(record.get("owner_id") or "")
+    actor_scope = _extract_candidate_scope(manager, manager.get("organization_context"))
+    rec_scope = _extract_candidate_scope(record, record.get("organization_context"))
+
     if record.get("usage") == "personal":
-        return bool(record.get("owner_id")) and record["owner_id"] == manager.get("id")
-    if manager.get("role") == "admin":
+        if actor_scope["tenant_id"] or rec_scope["tenant_id"]:
+            if actor_scope["tenant_id"] != rec_scope["tenant_id"]:
+                return False
+        return bool(owner_id) and owner_id == actor_id
+
+    if _is_unscoped_platform_admin(manager):
         return True
-    if str(record.get("owner_id") or "") == str(manager.get("id") or ""):
-        return True
-    context = record.get("organization_context") or {}
-    return bool(context) and document_context_visible(
-        store,
-        manager,
-        context,
-        allow_global=False,
-    )
+
+    if actor_scope["tenant_id"] or rec_scope["tenant_id"]:
+        if actor_scope["tenant_id"] != rec_scope["tenant_id"]:
+            return False
+
+    if actor_scope["org_id"]:
+        if not rec_scope["org_id"] or rec_scope["org_id"] != actor_scope["org_id"]:
+            return False
+    elif rec_scope["org_id"]:
+        # Unscoped non-platform actors cannot read org-bound candidates unless owner.
+        return bool(owner_id) and owner_id == actor_id
+
+    if not rec_scope["org_id"] and not rec_scope["operating_unit_id"] and not rec_scope["tenant_id"]:
+        rec_ctx = rec_scope["organization_context"]
+        actor_ctx = actor_scope["organization_context"]
+        extra_keys = [key for key in ("batch_id", "course_id") if rec_ctx.get(key)]
+        if not extra_keys:
+            return bool(owner_id) and owner_id == actor_id
+        if not all(str(actor_ctx.get(key) or "") == str(rec_ctx[key]) for key in extra_keys):
+            return False
+
+    if manager.get("role") == "teacher":
+        return bool(owner_id) and owner_id == actor_id
+
+    if actor_scope["operating_unit_id"]:
+        target_ou = rec_scope["operating_unit_id"]
+        if not target_ou:
+            return False
+        if target_ou == actor_scope["operating_unit_id"]:
+            return True
+        if manager.get("role") == "college_admin":
+            return target_ou in visible_organization_ids(store, manager)
+        return False
+
+    return True
 
 
 def save_parsed_candidate(
@@ -48,12 +124,19 @@ def save_parsed_candidate(
     manager: dict[str, Any],
 ) -> dict[str, Any]:
     """Persist a review projection with ownership and organization metadata."""
+    scope = _extract_candidate_scope(manager, manager.get("organization_context"))
+    org_context = dict(scope["organization_context"])
+    if scope["tenant_id"]:
+        org_context["tenant_id"] = scope["tenant_id"]
     record = {
         "id": str(getattr(candidate, "candidate_id")),
         "candidate": candidate.model_dump(mode="json"),
         "candidate_kind": kind,
         "owner_id": str(manager.get("id") or ""),
-        "organization_context": dict(manager.get("organization_context") or {}),
+        "org_id": scope["org_id"],
+        "operating_unit_id": scope["operating_unit_id"],
+        "tenant_id": scope["tenant_id"],
+        "organization_context": org_context,
         "usage": "personal" if manager.get("role") == "teacher" else "shared",
         "status": str(getattr(candidate, "status", "needs_confirmation")),
     }

@@ -279,9 +279,7 @@ def _captured_job_scope(record: dict[str, Any]) -> dict[str, Any]:
 
 def is_platform_admin(user: dict[str, Any]) -> bool:
     role = str(user.get("role") or "")
-    if role == "platform_admin":
-        return True
-    if role != "admin":
+    if role not in {"admin", "platform_admin"}:
         return False
     scope = extract_actor_scope(user)
     return not scope["org_id"] and not scope["operating_unit_id"] and not scope["tenant_id"]
@@ -640,6 +638,56 @@ def project_import_job(record: dict[str, Any]) -> dict[str, Any]:
         "error": record.get("error"),
         "retryable": bool(record.get("retryable")),
     }
+
+
+def project_import_job_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact, strictly PII-free summary for list responses."""
+    job_id = str(record.get("job_id") or record.get("id") or "")
+    return {
+        "job_id": job_id,
+        "status": str(record.get("status") or "queued"),
+        "stage": str(record.get("stage") or "queued"),
+        "stage_label": str(record.get("stage_label") or STAGE_META["queued"][1]),
+        "progress_pct": int(record.get("progress_pct") or 0),
+        "candidate_id": record.get("candidate_id"),
+        "requires_teacher_confirmation": bool(record.get("requires_teacher_confirmation")),
+        "sandbox_summary": compact_sandbox_summary(record.get("sandbox_report")),
+        "gap_count": len(record.get("gap_entries") or []),
+        "error": record.get("error"),
+        "retryable": bool(record.get("retryable")),
+        "poll_url": f"/api/templates/import-jobs/{job_id}",
+        "created_at": str(record.get("created_at") or ""),
+        "updated_at": str(record.get("updated_at") or ""),
+    }
+
+
+def list_template_import_jobs(
+    store: Store,
+    *,
+    actor: dict[str, Any],
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List scoped async ``template.import`` jobs ordered newest-first."""
+    if not user_can_access_template_jobs(actor):
+        return []
+    clamped_limit = max(1, min(int(limit), 200))
+    matched: list[dict[str, Any]] = []
+    for record in store.list_workflow_records(TEMPLATE_IMPORT_JOB_RECORD_KIND, limit=5000):
+        if not record_in_actor_scope(store, actor, record):
+            continue
+        if status is not None and str(record.get("status") or "") != status:
+            continue
+        matched.append(record)
+    matched.sort(
+        key=lambda rec: (
+            str(rec.get("created_at") or ""),
+            str(rec.get("updated_at") or ""),
+            str(rec.get("job_id") or rec.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    return [project_import_job_summary(rec) for rec in matched[:clamped_limit]]
 
 
 def enqueue_template_import_job(
@@ -1231,8 +1279,10 @@ __all__ = [
     "enqueue_template_import_job",
     "extract_actor_scope",
     "is_platform_admin",
+    "list_template_import_jobs",
     "make_server_layout_refresh_fn",
     "project_import_job",
+    "project_import_job_summary",
     "query_capability_gaps",
     "record_capability_gaps",
     "record_in_actor_scope",

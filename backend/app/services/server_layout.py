@@ -244,6 +244,7 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
     with tempfile.TemporaryDirectory(prefix="paperguard-server-layout-") as temporary:
         directory = Path(temporary)
         rows = []
+        runner_mode = None
         if toc_active:
             previous = None
             for attempt in range(4):
@@ -251,7 +252,9 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
                 source = directory / f"input-{attempt}.docx"
                 _write_package(source, _server_layout_input_parts(parts, profile))
                 run = directory / f"round-{attempt}"
-                layout._office_roundtrip(source, run, named_destinations=True)
+                mode = layout._office_roundtrip(source, run, named_destinations=True)
+                if mode is not None:
+                    runner_mode = mode
                 before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
                 rows, _ = layout._read_toc(run / "updated.docx", profile, project, allow_server_style_aliases=True)
                 with zipfile.ZipFile(run / "updated.docx") as measured:
@@ -274,7 +277,9 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
             source = directory / "input-0.docx"
             _write_package(source, _server_layout_input_parts(parts, profile))
             run = directory / "round-0"
-            layout._office_roundtrip(source, run, named_destinations=True)
+            mode = layout._office_roundtrip(source, run, named_destinations=True)
+            if mode is not None:
+                runner_mode = mode
             before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
             if (before["page_count"], before["destinations"]) != (after["page_count"], after["destinations"]):
                 raise ProfileError("服务器排版分页未能收敛")
@@ -299,6 +304,8 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
                    "document_manifest_sha256": manifest, "toc": layout._toc_state(rows) if toc_active else [],
                    "page_count": measured["page_count"], "server_layout": measured,
                    "cover_evidence": measured.get("cover_evidence")}
+        if runner_mode is not None:
+            receipt["runner_mode"] = runner_mode
         receipt["signature"] = layout._mac(receipt, version)
         parts[layout.RECEIPT_PART] = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         final_dir = directory / "final-probe"
@@ -336,6 +343,8 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
     previous_pair = (layout.PREVIOUS_WORKER_SHA256, _PREVIOUS_PROBE_SHA256)
     engine_valid = ((engine_pair == current_pair and receipt.get("pagination_measurement") == "two_refreshed_layouts")
                     or (engine_pair == previous_pair and "pagination_measurement" not in receipt))
+    if "runner_mode" in receipt and receipt.get("runner_mode") not in {"uno_java", "native_headless"}:
+        raise ProfileError("服务器排版运行器标识无效")
     if (receipt.get("pagination_source") != "libreoffice_server" or receipt.get("state_stable") is not True
             or receipt.get("page_reference_mode") != "bookmark_pageref"
             or receipt.get("document_manifest_sha256") != manifest
