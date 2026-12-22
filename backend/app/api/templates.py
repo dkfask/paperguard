@@ -14,7 +14,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict
 
 from app.api import ai as ai_api
-from app.auth import current_user, require_manager, require_template_manager
+from app.auth import current_user, require_template_manager
 from app.core.feature_flags import require_general_document_platform
 from app.core.extract.specification import extract_writing_specification, render_specification_markdown
 
@@ -300,6 +300,21 @@ async def create_template_import_job(
     )
 
 
+@router.get("/import-jobs", dependencies=[Depends(require_general_document_platform)])
+def list_template_import_jobs_endpoint(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    actor: dict = Depends(require_template_job_actor),
+    store: Store = Depends(get_store),
+) -> list[dict]:
+    """List scoped async ``template.import`` jobs ordered newest-first."""
+    from app.services.template_import_jobs import list_template_import_jobs
+
+    if status is not None and status not in {"queued", "running", "succeeded", "failed"}:
+        raise HTTPException(status_code=400, detail="status 仅支持 queued、running、succeeded 或 failed")
+    return list_template_import_jobs(store, actor=actor, status=status, limit=limit)
+
+
 @router.get("/import-jobs/{job_id}", dependencies=[Depends(require_general_document_platform)])
 def get_template_import_job(
     job_id: str,
@@ -539,7 +554,7 @@ async def strip_template_comments(file: UploadFile = File(...),
 @router.post("/parse", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 async def parse_docx_template_candidate(file: UploadFile = File(...),
                                         spec_file: UploadFile | None = File(default=None),
-                                        manager: dict = Depends(require_manager),
+                                        manager: dict = Depends(require_template_job_actor),
                                         store: Store = Depends(get_store)) -> TemplateParseCandidate:
     """Parse an uploaded Word document into a generic candidate for human confirmation.
 
@@ -661,7 +676,7 @@ async def parse_docx_template_candidate(file: UploadFile = File(...),
 
 @router.get("/parse/candidates", response_model=list[TemplateParseCandidate], dependencies=[Depends(require_general_document_platform)])
 def list_docx_template_candidates(
-    manager: dict = Depends(require_manager),
+    manager: dict = Depends(require_template_job_actor),
     store: Store = Depends(get_store),
 ) -> list[TemplateParseCandidate]:
     """List recent template candidates available for manager review."""
@@ -703,7 +718,7 @@ def _published_template_sha256(template: PaperTemplate) -> str:
 @router.get("/parse/candidates/{candidate_id}", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 def get_docx_template_candidate(
     candidate_id: str,
-    manager: dict = Depends(require_manager),
+    manager: dict = Depends(require_template_job_actor),
     store: Store = Depends(get_store),
 ) -> TemplateParseCandidate:
     """Restore one scoped template candidate after a page refresh."""
@@ -717,7 +732,7 @@ def get_docx_template_candidate(
 @router.post("/parse/assess", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 def assess_docx_template_candidate(
     candidate: TemplateParseCandidate,
-    manager: dict = Depends(require_manager),
+    manager: dict = Depends(require_template_job_actor),
     store: Store = Depends(get_store),
 ) -> TemplateParseCandidate:
     """Return a fresh assessment for an edited candidate without persisting it."""
@@ -739,7 +754,7 @@ class CandidateWritingProfileRequest(BaseModel):
 
 @router.post("/parse/writing-profile", dependencies=[Depends(require_general_document_platform)])
 def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
-                                      manager: dict = Depends(require_manager), store: Store = Depends(get_store)) -> dict:
+                                      manager: dict = Depends(require_template_job_actor), store: Store = Depends(get_store)) -> dict:
     try:
         bound, record = bind_candidate_for_confirmation(store,TEMPLATE_CANDIDATE_KIND,payload.candidate,TemplateParseCandidate,manager)
     except CandidateBindingError as exc:
@@ -839,7 +854,7 @@ class CandidatePublishRequest(BaseModel):
 @router.post("/parse/publish", dependencies=[Depends(require_general_document_platform)])
 def publish_docx_template_candidate(
     payload: CandidatePublishRequest,
-    manager: dict = Depends(require_manager),
+    manager: dict = Depends(require_template_job_actor),
     store: Store = Depends(get_store),
 ) -> dict:
     try:
@@ -917,7 +932,9 @@ def publish_docx_template_candidate(
     existing = store.get_template(candidate.template_id)
     if publication is None and existing is not None:
         raise HTTPException(status_code=409, detail="模板 ID 已被其他模板占用，不能覆盖")
-    if manager.get("role") != "admin" and not template.organization_context:
+    from app.services.template_import_jobs import is_platform_admin
+
+    if not is_platform_admin(manager) and not template.organization_context:
         raise HTTPException(status_code=422, detail="教师发布模板前必须绑定学校或组织范围")
 
     if publication is None:
@@ -935,7 +952,7 @@ def publish_docx_template_candidate(
 
     template.admission_provenance = {
         "source": "document_template_candidate",
-        "visibility": "global" if manager.get("role") == "admin" and not template.organization_context else "organization",
+        "visibility": "global" if is_platform_admin(manager) and not template.organization_context else "organization",
         "published_by_id": str(manager.get("id") or ""),
         "candidate_id": candidate.candidate_id,
         "candidate_version": candidate.version,
@@ -1012,7 +1029,7 @@ def publish_docx_template_candidate(
 
 @router.post("/parse/confirm", response_model=TemplateParseCandidate, dependencies=[Depends(require_general_document_platform)])
 def confirm_docx_template_candidate(candidate: TemplateParseCandidate,
-                                    manager: dict = Depends(require_manager),
+                                    manager: dict = Depends(require_template_job_actor),
                                     store: Store = Depends(get_store)) -> TemplateParseCandidate:
     """Record human confirmation on a candidate; publishing is a later phase."""
     try:

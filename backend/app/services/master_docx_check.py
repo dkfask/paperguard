@@ -1239,6 +1239,8 @@ def _apply_master_layout_review_policy(report, verified_receipt):
                  and not verified_receipt.get("toc_active"))
              or (verified_receipt.get("version") == SERVER_BODY_ONLY_VERSION
                  and verified_receipt.get("pagination_source") == "libreoffice_server"
+                 and verified_receipt.get("runner_mode") != "native_headless"
+                 and verified_receipt.get("pagination_measurement") != "static_headless_layouts"
                  and not verified_receipt.get("toc_active")))
         and verified_receipt.get("state_stable") is True
         and len(layout_checks) == 1 and layout_checks[0].get("status") == "pass"

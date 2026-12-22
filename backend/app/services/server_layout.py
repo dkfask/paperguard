@@ -202,7 +202,9 @@ def _probe(parts: dict[str, bytes], project, profile, rows: list[dict], director
     measured_parts, tables = _instrument_rows(_server_layout_input_parts(parts, profile), targets)
     source = directory / "probe.docx"
     _write_package(source, measured_parts)
-    layout._office_roundtrip(source, directory / "render", named_destinations=True)
+    mode = layout._office_roundtrip(source, directory / "render", named_destinations=True)
+    if toc_active and mode == "native_headless":
+        raise ProfileError("原生 LibreOffice 命令行模式无法刷新目录域与页码，请配置已校验的 Java/UNO 排版组件")
     before = layout._pdf_state(directory / "render/before.pdf")
     after = layout._pdf_state(directory / "render/after.pdf")
     before_pages, before_positions = _pdf_destinations(directory / "render/before.pdf")
@@ -244,6 +246,7 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
     with tempfile.TemporaryDirectory(prefix="paperguard-server-layout-") as temporary:
         directory = Path(temporary)
         rows = []
+        runner_mode = None
         if toc_active:
             previous = None
             for attempt in range(4):
@@ -251,7 +254,11 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
                 source = directory / f"input-{attempt}.docx"
                 _write_package(source, _server_layout_input_parts(parts, profile))
                 run = directory / f"round-{attempt}"
-                layout._office_roundtrip(source, run, named_destinations=True)
+                mode = layout._office_roundtrip(source, run, named_destinations=True)
+                if mode == "native_headless":
+                    raise ProfileError("原生 LibreOffice 命令行模式无法刷新目录域与页码，请配置已校验的 Java/UNO 排版组件")
+                if mode is not None:
+                    runner_mode = mode
                 before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
                 rows, _ = layout._read_toc(run / "updated.docx", profile, project, allow_server_style_aliases=True)
                 with zipfile.ZipFile(run / "updated.docx") as measured:
@@ -274,7 +281,9 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
             source = directory / "input-0.docx"
             _write_package(source, _server_layout_input_parts(parts, profile))
             run = directory / "round-0"
-            layout._office_roundtrip(source, run, named_destinations=True)
+            mode = layout._office_roundtrip(source, run, named_destinations=True)
+            if mode is not None:
+                runner_mode = mode
             before, after = layout._pdf_state(run / "before.pdf"), layout._pdf_state(run / "after.pdf")
             if (before["page_count"], before["destinations"]) != (after["page_count"], after["destinations"]):
                 raise ProfileError("服务器排版分页未能收敛")
@@ -288,17 +297,22 @@ def refresh_server_layout(output_path: Path, project, profile) -> None:
         measured = _probe(parts, project, profile, rows, first_dir, toc_active)
         manifest = digest({name: hashlib.sha256(data).hexdigest() for name, data in sorted(parts.items())})
         version = layout.SERVER_TOC_VERSION if toc_active else layout.SERVER_BODY_ONLY_VERSION
+        if runner_mode == "native_headless" and toc_active:
+            raise ProfileError("原生 LibreOffice 命令行模式无法刷新目录域与页码，请配置已校验的 Java/UNO 排版组件")
+        is_native_headless = runner_mode == "native_headless"
         receipt = {"version": version, "page_reference_mode": "bookmark_pageref",
                    "pagination_source": "libreoffice_server", "state_stable": True,
                    "toc_active": toc_active,
-                   "pagination_measurement": "two_refreshed_layouts",
+                   "pagination_measurement": "static_headless_layouts" if is_native_headless else "two_refreshed_layouts",
                    "worker_sha256": hashlib.sha256(layout.WORKER.read_bytes()).hexdigest(),
                    "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                   "dependency_sha256": json.loads(layout.DEPENDENCY.read_text())["sha256"],
+                   "dependency_sha256": None if is_native_headless else json.loads(layout.DEPENDENCY.read_text())["sha256"],
                    "source_profile_sha256": profile["profile_sha256"], "project_content_hash": project_content_hash(project),
                    "document_manifest_sha256": manifest, "toc": layout._toc_state(rows) if toc_active else [],
                    "page_count": measured["page_count"], "server_layout": measured,
                    "cover_evidence": measured.get("cover_evidence")}
+        if runner_mode is not None:
+            receipt["runner_mode"] = runner_mode
         receipt["signature"] = layout._mac(receipt, version)
         parts[layout.RECEIPT_PART] = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         final_dir = directory / "final-probe"
@@ -334,15 +348,28 @@ def verify_server_receipt(data: bytes, project, profile, receipt: dict) -> dict:
     engine_pair = (receipt.get("worker_sha256"), receipt.get("probe_sha256"))
     current_pair = (hashlib.sha256(layout.WORKER.read_bytes()).hexdigest(), hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     previous_pair = (layout.PREVIOUS_WORKER_SHA256, _PREVIOUS_PROBE_SHA256)
-    engine_valid = ((engine_pair == current_pair and receipt.get("pagination_measurement") == "two_refreshed_layouts")
-                    or (engine_pair == previous_pair and "pagination_measurement" not in receipt))
+    runner_mode = receipt.get("runner_mode")
+    if "runner_mode" in receipt and runner_mode not in {"uno_java", "native_headless"}:
+        raise ProfileError("服务器排版运行器标识无效")
+    if runner_mode == "native_headless":
+        if toc_active or version != layout.SERVER_BODY_ONLY_VERSION:
+            raise ProfileError("原生 LibreOffice 命令行模式不能签发目录刷新排版证据")
+        engine_valid = (
+            engine_pair == current_pair
+            and receipt.get("pagination_measurement") == "static_headless_layouts"
+        )
+        dependency_valid = receipt.get("dependency_sha256") is None
+    else:
+        engine_valid = ((engine_pair == current_pair and receipt.get("pagination_measurement") == "two_refreshed_layouts")
+                        or (engine_pair == previous_pair and "pagination_measurement" not in receipt))
+        dependency_valid = receipt.get("dependency_sha256") == json.loads(layout.DEPENDENCY.read_text())["sha256"]
     if (receipt.get("pagination_source") != "libreoffice_server" or receipt.get("state_stable") is not True
             or receipt.get("page_reference_mode") != "bookmark_pageref"
             or receipt.get("document_manifest_sha256") != manifest
             or receipt.get("source_profile_sha256") != profile.get("profile_sha256")
             or receipt.get("project_content_hash") != project_content_hash(project)
             or not engine_valid
-            or receipt.get("dependency_sha256") != json.loads(layout.DEPENDENCY.read_text())["sha256"]
+            or not dependency_valid
             or not isinstance(server, dict) or type(receipt.get("page_count")) is not int
             or not 1 <= receipt["page_count"] <= 500 or server.get("page_count") != receipt["page_count"]
             or not re.fullmatch(r"[0-9a-f]{64}", str(server.get("pdf_sha256", "")))):

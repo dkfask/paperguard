@@ -980,6 +980,10 @@ def run_scenario_trials(
                                     "version": receipt.get("version"),
                                     "toc_count": len(receipt.get("toc") or []),
                                 }
+                                if receipt.get("runner_mode"):
+                                    receipt_summary["runner_mode"] = receipt["runner_mode"]
+                                if receipt.get("pagination_measurement"):
+                                    receipt_summary["pagination_measurement"] = receipt["pagination_measurement"]
                             else:
                                 layout_verification = "failed"
                         except Exception as exc:
