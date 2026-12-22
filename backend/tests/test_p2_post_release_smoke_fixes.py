@@ -146,11 +146,17 @@ def _env_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
     return store
 
 
-def _create_and_run_import(client: TestClient, store: Store, user: dict[str, Any], filename: str = "master.docx") -> dict[str, Any]:
+def _create_and_run_import(
+    client: TestClient,
+    store: Store,
+    user: dict[str, Any],
+    filename: str = "master.docx",
+    docx_bytes: bytes | None = None,
+) -> dict[str, Any]:
     with _client_for(store, user):
         enq = client.post(
             "/api/templates/import-jobs",
-            files={"file": (filename, _make_docx_bytes(), DOCX_MIME)},
+            files={"file": (filename, docx_bytes if docx_bytes is not None else _make_docx_bytes(), DOCX_MIME)},
             data={"run_sandbox": "false"},
         )
         assert enq.status_code == 202, enq.text
@@ -176,7 +182,19 @@ def test_school_admin_completes_import_to_candidate_inspect_list_and_confirm(
     student_a = _make_user("stu-a", "student", org_id="org-a")
     client = TestClient(app)
 
-    job = _create_and_run_import(client, store, school_admin_a, "school_a.docx")
+    # Build a clean admissible DOCX (no unmapped header/footer/cover table) so confirm
+    # and publish execute unconditionally without any if-guard.
+    clean_doc = Document()
+    clean_doc.styles["Normal"].font.size = Pt(12)
+    clean_doc.add_heading("摘要", 1)
+    clean_doc.add_paragraph("摘要正文示例内容，用于验证准入通过与确认流程。")
+    clean_doc.add_heading("第1章 绪论", 1)
+    clean_doc.add_paragraph("正文示例内容，保持段落结构与默认样式一致。")
+    clean_doc.add_heading("参考文献", 1)
+    clean_doc.add_paragraph("[1] 示例文献作者. 论文格式研究[J]. 计算机科学, 2024, 51(1): 1-10.")
+    clean_buf = io.BytesIO()
+    clean_doc.save(clean_buf)
+    job = _create_and_run_import(client, store, school_admin_a, "clean.docx", docx_bytes=clean_buf.getvalue())
     candidate_id = job["candidate_id"]
     assert candidate_id
 
@@ -194,14 +212,14 @@ def test_school_admin_completes_import_to_candidate_inspect_list_and_confirm(
         assessed = client.post("/api/templates/parse/assess", json=cand)
         assert assessed.status_code == 200, assessed.text
 
-        if not cand["admission_assessment"].get("blockers"):
-            confirmed = client.post("/api/templates/parse/confirm", json=cand)
-            assert confirmed.status_code == 200, confirmed.text
-            assert confirmed.json()["status"] == "confirmed"
+        assert cand["admission_assessment"].get("blockers") == [], cand["admission_assessment"]
+        confirmed = client.post("/api/templates/parse/confirm", json=cand)
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["status"] == "confirmed"
 
-            # Publish reaches business check (missing trial evidence -> 409), NOT 403!
-            publish = client.post("/api/templates/parse/publish", json={"candidate_id": candidate_id})
-            assert publish.status_code == 409, publish.text
+        # Publish reaches business check (missing trial evidence -> 409), NOT 403!
+        publish = client.post("/api/templates/parse/publish", json={"candidate_id": candidate_id})
+        assert publish.status_code == 409, publish.text
 
     # Student and inactive school_admin remain strictly rejected (403) on every candidate route.
     for denied in (student_a, inactive_school_admin):
@@ -365,7 +383,7 @@ def test_office_roundtrip_uses_native_headless_when_jar_absent(
 ) -> None:
     converter = _make_fake_converter(tmp_path)
     monkeypatch.setenv("PAPERGUARD_SOFFICE_PATH", str(converter))
-    monkeypatch.setenv("PAPERGUARD_OFFICE_JAR", str(tmp_path / "missing.jar"))
+    monkeypatch.delenv("PAPERGUARD_OFFICE_JAR", raising=False)
     monkeypatch.setenv("PAPERGUARD_JAVA_PATH", str(tmp_path / "missing-java"))
     monkeypatch.setenv("SECRET_KEY_SHOULD_NOT_LEAK", "top-secret")
 
@@ -378,6 +396,90 @@ def test_office_roundtrip_uses_native_headless_when_jar_absent(
     assert (out_dir / "before.pdf").read_bytes().startswith(b"%PDF-1.4")
     assert (out_dir / "after.pdf").read_bytes().startswith(b"%PDF-1.4")
     assert (out_dir / "updated.docx").read_bytes() == src.read_bytes()
+    # Temporary UserInstallation profile and staging subdirs are cleaned up in finally.
+    for leftover in ("profile", "before-out", "docx-out", "after-out"):
+        assert not (out_dir / leftover).exists(), f"leaked temp dir: {leftover}"
+
+
+def test_office_roundtrip_fails_closed_on_configured_missing_jar_and_missing_java(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    converter = _make_fake_converter(tmp_path)
+    src = tmp_path / "input.docx"
+    src.write_bytes(_make_docx_bytes())
+
+    # Explicitly configured PAPERGUARD_OFFICE_JAR that is missing MUST fail closed
+    # even when native libreoffice/soffice IS present.
+    monkeypatch.setenv("PAPERGUARD_SOFFICE_PATH", str(converter))
+    monkeypatch.setenv("PAPERGUARD_OFFICE_JAR", str(tmp_path / "configured-missing.jar"))
+    with pytest.raises(ProfileError, match="已配置的后台排版依赖文件不存在"):
+        office_layout._office_roundtrip(src, tmp_path / "run-cfg-missing", named_destinations=True)
+
+    # Explicitly configured valid JAR with missing Java MUST fail closed (no silent downgrade).
+    valid_jar = tmp_path / "valid.jar"
+    valid_jar.write_bytes(b"real-jar-placeholder")
+    expected_sha = hashlib.sha256(valid_jar.read_bytes()).hexdigest()
+    dep_file = tmp_path / "dependency.json"
+    dep_file.write_text(json.dumps({"sha256": expected_sha}), encoding="utf-8")
+    monkeypatch.setattr(office_layout, "DEPENDENCY", dep_file)
+    monkeypatch.setenv("PAPERGUARD_OFFICE_JAR", str(valid_jar))
+    monkeypatch.setenv("PAPERGUARD_JAVA_PATH", "")
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "java" else real_which(name))
+    with pytest.raises(ProfileError, match="缺少 Java 17 运行时"):
+        office_layout._office_roundtrip(src, tmp_path / "run-cfg-no-java", named_destinations=True)
+
+
+def test_native_headless_timeout_kills_process_group_and_cleans_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    slow_bin = tmp_path / "libreoffice"
+    slow_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import subprocess, sys, time, pathlib\n"
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    slow_bin.chmod(0o755)
+    monkeypatch.setenv("PAPERGUARD_SOFFICE_PATH", str(slow_bin))
+    monkeypatch.delenv("PAPERGUARD_OFFICE_JAR", raising=False)
+    monkeypatch.setattr(office_layout, "remaining_export_seconds", lambda cap=120: 0.4)
+
+    src = tmp_path / "input.docx"
+    src.write_bytes(_make_docx_bytes())
+    out_dir = tmp_path / "run-timeout"
+
+    with pytest.raises(ProfileError, match="失败或超时"):
+        office_layout._office_roundtrip(src, out_dir, named_destinations=True)
+
+    # Profile and temp subdirs must be removed even on timeout.
+    for leftover in ("profile", "before-out", "docx-out", "after-out"):
+        assert not (out_dir / leftover).exists(), f"leaked temp dir on timeout: {leftover}"
+
+    # Verify spawned child process in the group was terminated.
+    if pid_file.is_file():
+        child_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        if alive:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        assert not alive, f"orphan child process {child_pid} survived timeout"
 
 
 def test_office_roundtrip_fails_closed_on_bad_jar_and_missing_runner(
@@ -396,15 +498,17 @@ def test_office_roundtrip_fails_closed_on_bad_jar_and_missing_runner(
     with pytest.raises(ProfileError, match="摘要不符"):
         office_layout._office_roundtrip(src, tmp_path / "run-bad-jar", named_destinations=True)
 
-    # Missing converter MUST fail closed.
+    # Missing converter MUST fail closed (even with PAPERGUARD_OFFICE_JAR unset).
     monkeypatch.setenv("PAPERGUARD_SOFFICE_PATH", str(tmp_path / "nonexistent-soffice"))
     monkeypatch.setattr(shutil, "which", lambda _name: None)
-    monkeypatch.setenv("PAPERGUARD_OFFICE_JAR", str(tmp_path / "missing.jar"))
+    monkeypatch.delenv("PAPERGUARD_OFFICE_JAR", raising=False)
     with pytest.raises(ProfileError, match="未就绪"):
         office_layout._office_roundtrip(src, tmp_path / "run-no-bin", named_destinations=True)
 
     # Non-zero exit or missing output file MUST fail closed.
-    fail_conv = _make_fake_converter(tmp_path / "fail_bin" if (tmp_path / "fail_bin").mkdir() or True else tmp_path, mode="fail")
+    fail_dir = tmp_path / "fail_bin"
+    fail_dir.mkdir()
+    fail_conv = _make_fake_converter(fail_dir, mode="fail")
     monkeypatch.setenv("PAPERGUARD_SOFFICE_PATH", str(fail_conv))
     with pytest.raises(ProfileError, match="原生 LibreOffice"):
         office_layout._office_roundtrip(src, tmp_path / "run-fail", named_destinations=True)
@@ -424,9 +528,6 @@ def test_server_layout_records_and_validates_native_headless_runner_mode(
     doc = Document()
     doc.add_heading("绪论", 1)
     doc.save(doc_path)
-    # Minimal body-only profile for deterministic receipt signing check.
-    with zipfile.ZipFile(doc_path) as zf:
-        parts = {name: zf.read(name) for name in zf.namelist()}
     profile = {
         "toc_active": False,
         "profile_sha256": hashlib.sha256(b"profile").hexdigest(),
@@ -471,21 +572,142 @@ def test_server_layout_records_and_validates_native_headless_runner_mode(
     receipt = office_layout.verify_layout_receipt(doc_path.read_bytes(), project, profile)
     assert receipt["runner_mode"] == "native_headless"
     assert receipt["pagination_source"] == "libreoffice_server"
+    assert receipt["pagination_measurement"] == "static_headless_layouts"
+    assert receipt["dependency_sha256"] is None
+
+    # master_docx_check must keep office_review_required=True for static_headless_layouts receipts.
+    from app.services.master_docx_check import _apply_master_layout_review_policy
+    report = {
+        "checks": [{"rule": "master.layout_receipt", "status": "pass"}],
+        "check_count": 1,
+        "unsupported": [],
+        "layout_evidence_limitations": [],
+    }
+    _apply_master_layout_review_policy(report, receipt)
+    assert report["office_review_required"] is True
+
+    def _resign(mutator, version=office_layout.SERVER_BODY_ONLY_VERSION):
+        with zipfile.ZipFile(doc_path) as zf:
+            out_parts = {name: zf.read(name) for name in zf.namelist()}
+        tampered = json.loads(out_parts[office_layout.RECEIPT_PART])
+        tampered.pop("signature")
+        mutator(tampered)
+        tampered["signature"] = office_layout._mac(tampered, version)
+        out_parts[office_layout.RECEIPT_PART] = json.dumps(tampered).encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for k, v in out_parts.items():
+                zf.writestr(k, v)
+        return buf.getvalue()
 
     # Unknown runner_mode in signed receipt MUST be rejected.
-    with zipfile.ZipFile(doc_path) as zf:
-        out_parts = {name: zf.read(name) for name in zf.namelist()}
-    tampered = json.loads(out_parts[office_layout.RECEIPT_PART])
-    tampered.pop("signature")
-    tampered["runner_mode"] = "forged_runner"
-    tampered["signature"] = office_layout._mac(tampered, office_layout.SERVER_BODY_ONLY_VERSION)
-    out_parts[office_layout.RECEIPT_PART] = json.dumps(tampered).encode()
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for k, v in out_parts.items():
-            zf.writestr(k, v)
     with pytest.raises(ProfileError, match="运行器标识无效"):
-        office_layout.verify_layout_receipt(buf.getvalue(), project, profile)
+        office_layout.verify_layout_receipt(
+            _resign(lambda r: r.__setitem__("runner_mode", "forged_runner")),
+            project, profile,
+        )
+
+    # native_headless forging two_refreshed_layouts MUST be rejected.
+    with pytest.raises(ProfileError, match="不一致"):
+        office_layout.verify_layout_receipt(
+            _resign(lambda r: r.__setitem__("pagination_measurement", "two_refreshed_layouts")),
+            project, profile,
+        )
+
+    # native_headless forging a dependency_sha256 MUST be rejected.
+    with pytest.raises(ProfileError, match="不一致"):
+        office_layout.verify_layout_receipt(
+            _resign(lambda r: r.__setitem__("dependency_sha256", "a" * 64)),
+            project, profile,
+        )
+
+    # uno_java claiming static_headless_layouts MUST be rejected.
+    with pytest.raises(ProfileError, match="不一致"):
+        office_layout.verify_layout_receipt(
+            _resign(lambda r: r.update({
+                "runner_mode": "uno_java",
+                "dependency_sha256": json.loads(office_layout.DEPENDENCY.read_text())["sha256"],
+            })),
+            project, profile,
+        )
+
+    # native_headless MUST fail closed for toc_active=True (never mints TOC refresh receipt).
+    toc_profile = {**profile, "toc_active": True}
+    monkeypatch.setattr(server_layout, "_server_layout_input_parts", lambda parts, _profile: parts)
+    with pytest.raises(ProfileError, match="无法刷新目录"):
+        server_layout.refresh_server_layout(doc_path, project, toc_profile)
+
+    # Forged native_headless receipt with toc_active=True / SERVER_TOC_VERSION MUST be rejected.
+    with pytest.raises(ProfileError, match="不能签发目录刷新"):
+        office_layout.verify_layout_receipt(
+            _resign(
+                lambda r: r.update({"version": office_layout.SERVER_TOC_VERSION, "toc_active": True}),
+                version=office_layout.SERVER_TOC_VERSION,
+            ),
+            project, toc_profile,
+        )
+
+
+def test_admin_status_and_unscoped_job_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _env_store(tmp_path, monkeypatch)
+    disabled_admin = _make_user("admin-disabled", "admin", status="disabled")
+    suspended_platform = _make_user("plat-suspended", "platform_admin", status="suspended")
+    org_a_admin = _make_user("admin-a", "admin", org_id="org-a")
+    org_a_school = _make_user("sadmin-a", "school_admin", org_id="org-a")
+    platform_admin = _make_user("plat-active", "admin", status="active")
+    creator = _make_user("creator-unscoped", "teacher", status="active")
+    client = TestClient(app)
+
+    # Disabled/suspended admin & platform_admin MUST be rejected (403).
+    assert not tij.user_can_access_template_jobs(disabled_admin)
+    assert not tij.user_can_access_template_jobs(suspended_platform)
+    for blocked in (disabled_admin, suspended_platform):
+        with _client_for(store, blocked):
+            assert client.get("/api/templates/import-jobs").status_code == 403
+            assert client.get("/api/templates/parse/candidates").status_code == 403
+
+    # Unscoped legacy job record owned by creator MUST NOT leak to org-scoped actors.
+    legacy_job = {
+        "id": "tpljob_legacyunscoped1",
+        "job_id": "tpljob_legacyunscoped1",
+        "status": "succeeded",
+        "stage": "succeeded",
+        "progress_pct": 100,
+        "owner_id": "creator-unscoped",
+        "org_id": "",
+        "operating_unit_id": "",
+        "tenant_id": "",
+        "organization_context": {},
+        "created_at": "2026-12-22T01:00:00+00:00",
+        "updated_at": "2026-12-22T01:00:00+00:00",
+    }
+    store.save_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, legacy_job)
+
+    for outsider in (org_a_admin, org_a_school):
+        assert not tij.record_in_actor_scope(store, outsider, legacy_job)
+        with _client_for(store, outsider):
+            assert client.get("/api/templates/import-jobs/tpljob_legacyunscoped1").status_code == 404
+            assert "tpljob_legacyunscoped1" not in [i["job_id"] for i in client.get("/api/templates/import-jobs").json()]
+
+    # Exact creator and active unscoped platform admin CAN access it.
+    assert tij.record_in_actor_scope(store, creator, legacy_job)
+    assert tij.record_in_actor_scope(store, platform_admin, legacy_job)
+
+    # Empty owner_id must NEVER match empty user id.
+    orphan = {**legacy_job, "id": "tpljob_orphanempty01", "job_id": "tpljob_orphanempty01", "owner_id": ""}
+    assert not tij.record_in_actor_scope(store, {"id": "", "role": "teacher", "status": "active", "organization_context": {}}, orphan)
+
+    # Legacy org-bound job with org only inside organization_context must still isolate org-b admin.
+    legacy_org_a = {
+        **legacy_job,
+        "id": "tpljob_legacyorga001",
+        "job_id": "tpljob_legacyorga001",
+        "organization_context": {"school_id": "org-a"},
+    }
+    assert not tij.record_in_actor_scope(store, _make_user("admin-b", "admin", org_id="org-b"), legacy_org_a)
+    assert tij.record_in_actor_scope(store, org_a_admin, legacy_org_a)
 
 
 def test_sandbox_fails_closed_when_server_layout_enabled_without_runner(

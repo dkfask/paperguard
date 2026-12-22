@@ -122,6 +122,23 @@ def _write_office_profile_registry(profile: Path, *, named_destinations: bool, d
     )
 
 
+def _kill_process_group(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        process.wait()
+
+
 def _run_headless_convert(
     command: list[str],
     *,
@@ -140,16 +157,11 @@ def _run_headless_convert(
     try:
         return process.wait(timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
+        _kill_process_group(process)
         check_export_budget()
         raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
     finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        _kill_process_group(process)
 
 
 def _native_headless_roundtrip(
@@ -159,33 +171,39 @@ def _native_headless_roundtrip(
     *,
     named_destinations: bool = False,
 ) -> str:
-    """Run deterministic LibreOffice headless conversions without Java/UNO JAR."""
+    """Run static LibreOffice headless conversions without Java/UNO JAR.
+
+    NOTE: Plain ``--headless --convert-to`` does NOT execute UNO index/field
+    refresh. Callers must NOT claim ``two_refreshed_layouts`` or TOC refresh
+    from this runner.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     profile = directory / "profile"
     profile.mkdir(mode=0o700)
-    _write_office_profile_registry(profile, named_destinations=named_destinations, disable_macros=True)
-    source = input_path.resolve()
-    environment = _environment()
-    base_cmd = [
-        converter,
-        "--headless",
-        "--nologo",
-        "--nodefault",
-        "--nolockcheck",
-        "--norestore",
-        f"-env:UserInstallation={profile.resolve().as_uri()}",
-    ]
     before_dir = directory / "before-out"
     roundtrip_dir = directory / "docx-out"
     after_dir = directory / "after-out"
-    for sub in (before_dir, roundtrip_dir, after_dir):
-        sub.mkdir(mode=0o700)
     before_pdf = directory / "before.pdf"
     updated_docx = directory / "updated.docx"
     after_pdf = directory / "after.pdf"
 
-    check_export_budget()
     try:
+        _write_office_profile_registry(profile, named_destinations=named_destinations, disable_macros=True)
+        source = input_path.resolve()
+        environment = _environment()
+        base_cmd = [
+            converter,
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nolockcheck",
+            "--norestore",
+            f"-env:UserInstallation={profile.resolve().as_uri()}",
+        ]
+        for sub in (before_dir, roundtrip_dir, after_dir):
+            sub.mkdir(mode=0o700)
+
+        check_export_budget()
         with (directory / "office.log").open("wb") as log:
             rc = _run_headless_convert(
                 [*base_cmd, "--convert-to", "pdf", "--outdir", str(before_dir), str(source)],
@@ -225,6 +243,9 @@ def _native_headless_roundtrip(
     except OSError as exc:
         check_export_budget()
         raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
+    finally:
+        for temp_dir in (profile, before_dir, roundtrip_dir, after_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     if not all(path.is_file() and path.stat().st_size > 0 for path in (before_pdf, after_pdf, updated_docx)):
         raise ProfileError("排版组件未能完成目录刷新，未提供未经验证的文件")
@@ -234,10 +255,20 @@ def _native_headless_roundtrip(
 def _office_roundtrip(input_path: Path, directory: Path, *, named_destinations: bool = False) -> str:
     converter = _find_converter()
     java = os.environ.get("PAPERGUARD_JAVA_PATH") or shutil.which("java")
-    jar = Path(os.environ.get("PAPERGUARD_OFFICE_JAR","/app/office/libreoffice.jar"))
+    jar_env = os.environ.get("PAPERGUARD_OFFICE_JAR")
+    jar_configured = jar_env is not None and jar_env.strip() != ""
+    jar = Path(jar_env.strip()) if jar_configured else Path("/app/office/libreoffice.jar")
     if not converter:
         raise ProfileError("后台目录排版组件未就绪，请配置 LibreOffice、Java 17 及已校验的排版依赖")
-    if jar.is_file():
+    if jar_configured:
+        if not jar.is_file():
+            raise ProfileError("已配置的后台排版依赖文件不存在，已拒绝降级执行")
+        dependency = json.loads(DEPENDENCY.read_text())
+        if hashlib.sha256(jar.read_bytes()).hexdigest() != dependency["sha256"]:
+            raise ProfileError("后台排版依赖摘要不符，已拒绝执行")
+        if not java:
+            raise ProfileError("已配置后台排版依赖，但缺少 Java 17 运行时，已拒绝降级执行")
+    elif jar.is_file():
         dependency = json.loads(DEPENDENCY.read_text())
         if hashlib.sha256(jar.read_bytes()).hexdigest() != dependency["sha256"]:
             raise ProfileError("后台排版依赖摘要不符，已拒绝执行")
@@ -247,48 +278,47 @@ def _office_roundtrip(input_path: Path, directory: Path, *, named_destinations: 
         return _native_headless_roundtrip(converter, input_path, directory, named_destinations=named_destinations)
     directory.mkdir(parents=True,exist_ok=True)
     profile = directory/"profile";profile.mkdir(mode=0o700)
-    _write_office_profile_registry(profile, named_destinations=named_destinations)
-    name = "pg_"+uuid.uuid4().hex
-    environment = _environment()
-    check_export_budget()
-    with (directory/"office.log").open("wb") as log:
-        process = subprocess.Popen([converter,"--headless","--nologo","--norestore","--nodefault",
-            f"-env:UserInstallation={profile.resolve().as_uri()}",f"--accept=pipe,name={name};urp;StarOffice.ComponentContext"],
-            stdout=log,stderr=log,env=environment,start_new_session=True,umask=0o077)
-        pipe = None
-        try:
-            deadline = time.monotonic()+20
-            while time.monotonic()<deadline:
+    try:
+        _write_office_profile_registry(profile, named_destinations=named_destinations)
+        name = "pg_"+uuid.uuid4().hex
+        environment = _environment()
+        check_export_budget()
+        with (directory/"office.log").open("wb") as log:
+            process = subprocess.Popen([converter,"--headless","--nologo","--norestore","--nodefault",
+                f"-env:UserInstallation={profile.resolve().as_uri()}",f"--accept=pipe,name={name};urp;StarOffice.ComponentContext"],
+                stdout=log,stderr=log,env=environment,start_new_session=True,umask=0o077)
+            pipe = None
+            try:
+                deadline = time.monotonic()+20
+                while time.monotonic()<deadline:
+                    check_export_budget()
+                    found = [p for base in (Path("/tmp"),Path("/var/tmp")) for p in base.glob("OSL_PIPE_*"+name)]
+                    if found:
+                        pipe=found[0]
+                        info=pipe.stat()
+                        if info.st_uid!=os.getuid() or not stat.S_ISSOCK(info.st_mode):
+                            raise ProfileError("排版任务的私有连接无效")
+                        pipe.chmod(0o600)
+                        break
+                    if process.poll() is not None:
+                        break
+                    time.sleep(min(.1, remaining_export_seconds()))
+                if pipe is None:
+                    raise ProfileError("排版组件启动失败，目录结果未获验证")
+                result=subprocess.run([java,"-Xmx256m","-cp",str(jar),str(WORKER),str(pipe),str(input_path),str(directory)],
+                    capture_output=True,text=True,timeout=remaining_export_seconds(120),env=environment)
                 check_export_budget()
-                found = [p for base in (Path("/tmp"),Path("/var/tmp")) for p in base.glob("OSL_PIPE_*"+name)]
-                if found:
-                    pipe=found[0]
-                    info=pipe.stat()
-                    if info.st_uid!=os.getuid() or not stat.S_ISSOCK(info.st_mode):
-                        raise ProfileError("排版任务的私有连接无效")
-                    pipe.chmod(0o600)
-                    break
-                if process.poll() is not None:
-                    break
-                time.sleep(min(.1, remaining_export_seconds()))
-            if pipe is None:
-                raise ProfileError("排版组件启动失败，目录结果未获验证")
-            result=subprocess.run([java,"-Xmx256m","-cp",str(jar),str(WORKER),str(pipe),str(input_path),str(directory)],
-                capture_output=True,text=True,timeout=remaining_export_seconds(120),env=environment)
-            check_export_budget()
-            if result.returncode!=0 or result.stdout.strip()!="OK" or not all((directory/name).is_file() for name in ("before.pdf","after.pdf","updated.docx")):
-                raise ProfileError("排版组件未能完成目录刷新，未提供未经验证的文件")
-        except (OSError,subprocess.TimeoutExpired) as exc:
-            check_export_budget()
-            raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
-        finally:
-            if process.poll() is None:
-                os.killpg(process.pid,signal.SIGTERM)
-                try:process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid,signal.SIGKILL);process.wait()
-            if pipe is not None and pipe.exists() and pipe.stat().st_uid==os.getuid():
-                pipe.unlink()
+                if result.returncode!=0 or result.stdout.strip()!="OK" or not all((directory/name).is_file() for name in ("before.pdf","after.pdf","updated.docx")):
+                    raise ProfileError("排版组件未能完成目录刷新，未提供未经验证的文件")
+            except (OSError,subprocess.TimeoutExpired) as exc:
+                check_export_budget()
+                raise ProfileError("目录排版失败或超时，请重试或由管理员检查排版组件") from exc
+            finally:
+                _kill_process_group(process)
+                if pipe is not None and pipe.exists() and pipe.stat().st_uid==os.getuid():
+                    pipe.unlink()
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
     return "uno_java"
 
 

@@ -224,7 +224,7 @@ def user_can_access_template_jobs(user: dict[str, Any]) -> bool:
         return False
     if role == "teacher" and user.get("status") != "active":
         return False
-    if role in {"college_admin", "school_admin"} and user.get("status") not in {None, "", "active"}:
+    if role in {"admin", "platform_admin", "college_admin", "school_admin"} and user.get("status") not in {None, "", "active"}:
         return False
     return True
 
@@ -306,22 +306,30 @@ def record_in_actor_scope(store: Store, user: dict[str, Any], record: dict[str, 
     if is_platform_admin(user):
         return True
     actor = extract_actor_scope(user)
-    rec_org = str(record.get("org_id") or "").strip()
-    rec_ou = str(record.get("operating_unit_id") or "").strip()
-    rec_tenant = str(record.get("tenant_id") or "").strip()
+    captured = _captured_job_scope(record)
+    rec_org = captured["org_id"]
+    rec_ou = captured["operating_unit_id"]
+    rec_tenant = captured["tenant_id"]
+    actor_id = str(user.get("id") or "")
+    owner_id = str(record.get("owner_id") or "")
+    is_owner = bool(owner_id) and owner_id == actor_id
 
     if actor["tenant_id"] or rec_tenant:
         if actor["tenant_id"] != rec_tenant:
             return False
+
+    if not rec_org and not rec_ou and not rec_tenant:
+        # Unscoped legacy records are visible only to platform admin or exact creator.
+        return is_owner
 
     if actor["org_id"]:
         if not rec_org or rec_org != actor["org_id"]:
             return False
     elif rec_org:
         # Unscoped non-platform user cannot read org-bound records unless owner.
-        return str(record.get("owner_id") or "") == str(user.get("id") or "")
+        return is_owner
 
-    if user.get("role") == "teacher" and str(record.get("owner_id") or "") != str(user.get("id") or ""):
+    if user.get("role") == "teacher" and not is_owner:
         return False
 
     if actor["operating_unit_id"]:
