@@ -367,6 +367,92 @@ def test_cross_tenant_and_operating_unit_isolation(tmp_path: Path, monkeypatch):
         assert gaps_a["summary"]["total_imports_analyzed"] == 1
 
 
+def test_teacher_can_only_read_and_retry_owned_job_within_operating_unit(tmp_path: Path, monkeypatch):
+    store = _env_store(tmp_path, monkeypatch)
+    owner = _make_user("teacher-owner", "teacher", org_id="org-a", college_id="ou-a1")
+    peer = _make_user("teacher-peer", "teacher", org_id="org-a", college_id="ou-a1")
+    college_admin = _make_user("college-admin-a1", "college_admin", org_id="org-a", college_id="ou-a1")
+    client = TestClient(app)
+
+    with _client_for(store, owner):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("teacher.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        job_id = enq.json()["job_id"]
+
+    record = store.get_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, job_id)
+    record.update({"status": "failed", "stage": "failed", "retryable": True})
+    store.save_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, record)
+    with store.workflow_transaction() as conn:
+        conn.execute("UPDATE jobs SET state = 'failed', attempt_count = max_attempts WHERE id = ?", (job_id,))
+
+    with _client_for(store, peer):
+        assert client.get(f"/api/templates/import-jobs/{job_id}").status_code == 404
+        assert client.post(f"/api/templates/import-jobs/{job_id}/retry").status_code == 404
+
+    with _client_for(store, college_admin):
+        assert client.get(f"/api/templates/import-jobs/{job_id}").status_code == 200
+
+    with _client_for(store, owner):
+        assert client.get(f"/api/templates/import-jobs/{job_id}").status_code == 200
+        assert client.post(f"/api/templates/import-jobs/{job_id}/retry").status_code == 200
+
+
+@pytest.mark.parametrize("terminal_failure", [False, True])
+@pytest.mark.parametrize("cleanup_errors", [1, 2])
+def test_terminal_job_status_survives_staged_upload_cleanup_error(tmp_path: Path, monkeypatch, terminal_failure: bool, cleanup_errors: int):
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user("admin-a", "admin", org_id="org-a")
+    client = TestClient(app)
+    real_rmtree = tij.shutil.rmtree
+    with _client_for(store, admin):
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={"file": ("cleanup.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            data={"run_sandbox": "false"},
+        )
+        assert enq.status_code == 202
+        job_id = enq.json()["job_id"]
+        stage_dir = tij._job_stage_dir(job_id)
+
+        if terminal_failure:
+            record = store.get_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, job_id)
+            record["manual_retry_count"] = tij.MAX_MANUAL_RETRIES
+            store.save_workflow_record(tij.TEMPLATE_IMPORT_JOB_RECORD_KIND, record)
+
+            def fail_import(*args, **kwargs):
+                raise RuntimeError("terminal import failure")
+
+            monkeypatch.setattr(tij, "parse_template_candidate", fail_import)
+
+        remaining_errors = cleanup_errors
+
+        def fail_staged_cleanup(path, *args, **kwargs):
+            nonlocal remaining_errors
+            if Path(path) == stage_dir and remaining_errors:
+                remaining_errors -= 1
+                raise OSError("temporary cleanup failure")
+            return real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(tij.shutil, "rmtree", fail_staged_cleanup)
+        result = tij.consume_template_import_jobs(store, consumer_id="test-worker")
+        if terminal_failure:
+            assert len(result["failed"]) == 1
+            assert store.get_job(job_id)["state"] == "failed"
+        else:
+            assert job_id in result["succeeded"]
+            assert store.get_job(job_id)["state"] == "succeeded"
+        assert stage_dir.exists() is (cleanup_errors == 2)
+
+        if cleanup_errors == 2:
+            monkeypatch.setattr(tij.shutil, "rmtree", real_rmtree)
+            tij._cleanup_staged_inputs(job_id)
+            assert not stage_dir.exists()
+
+
 def test_capability_gap_radar_ranking_filters_and_pii_free(tmp_path: Path, monkeypatch):
     store = _env_store(tmp_path, monkeypatch)
     admin = _make_user("admin-a", "admin", org_id="org-a")

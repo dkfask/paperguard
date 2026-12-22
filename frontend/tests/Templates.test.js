@@ -124,6 +124,45 @@ describe('Templates', () => {
     expect(api.fetchTemplates).toHaveBeenCalledTimes(2)
   })
 
+  it('ignores a delayed poll response after a newer import job is selected', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const deferredPoll = {}
+    api.createTemplateImportJob
+      .mockResolvedValueOnce({ job_id: 'job-old', status: 'queued' })
+      .mockResolvedValueOnce({ job_id: 'job-new', status: 'queued' })
+    api.fetchTemplateImportJob.mockImplementationOnce(jobId => {
+      expect(jobId).toBe('job-old')
+      return new Promise(resolve => { deferredPoll.resolve = resolve })
+    })
+    const wrapper = mountTemplates()
+    await flushPromises()
+    const input = wrapper.get('[data-test="template-import-file"]')
+    const oldFile = new File(['old'], 'old.docx')
+    Object.defineProperty(input.element, 'files', { value: [oldFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(api.fetchTemplateImportJob).toHaveBeenCalledWith('job-old')
+
+    const newFile = new File(['new'], 'new.docx')
+    Object.defineProperty(input.element, 'files', { value: [newFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+
+    deferredPoll.resolve({
+      job_id: 'job-old', status: 'succeeded', stage: 'succeeded', progress_pct: 100,
+      parse_result: templateCandidate({ candidate_id: 'stale-candidate', filename: 'old.docx' }),
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="import-job-banner"]').classes()).toContain('queued')
+    expect(wrapper.get('[data-test="import-job-stage"]').text()).toBe('templates.importJob.stageQueued')
+    expect(wrapper.find('[data-test="import-job-open-preview"]').exists()).toBe(false)
+    expect(api.fetchTemplateImportJob).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
   async function importPreview(candidate = templateCandidate()) {
     api.parseDocumentTemplate.mockResolvedValue(candidate)
     const wrapper = mountTemplates()

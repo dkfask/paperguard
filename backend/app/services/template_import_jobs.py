@@ -179,9 +179,13 @@ def _cleanup_staged_inputs(job_id: str) -> None:
     try:
         stage_dir = _job_stage_dir(job_id)
         if stage_dir.exists() and not stage_dir.is_symlink():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            try:
+                shutil.rmtree(stage_dir)
+            except OSError:
+                LOGGER.warning("retrying staged template import cleanup for job %s", job_id, exc_info=True)
+                shutil.rmtree(stage_dir)
     except Exception:
-        pass
+        LOGGER.warning("failed to remove staged template import inputs for job %s", job_id, exc_info=True)
 
 
 def cleanup_stale_staging_dirs(*, max_age_seconds: int = STALE_STAGING_TTL_SECONDS) -> int:
@@ -319,12 +323,13 @@ def record_in_actor_scope(store: Store, user: dict[str, Any], record: dict[str, 
         # Unscoped non-platform user cannot read org-bound records unless owner.
         return str(record.get("owner_id") or "") == str(user.get("id") or "")
 
+    if user.get("role") == "teacher" and str(record.get("owner_id") or "") != str(user.get("id") or ""):
+        return False
+
     if actor["operating_unit_id"]:
         return _operating_unit_visible(store, user, rec_ou)
 
-    # School-level / same-org admin or owner check for teacher.
-    if user.get("role") == "teacher":
-        return str(record.get("owner_id") or "") == str(user.get("id") or "")
+    # School-level / same-org administrators retain their existing scope.
     return True
 
 
