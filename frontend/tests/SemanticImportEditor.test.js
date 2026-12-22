@@ -211,4 +211,76 @@ describe('SemanticImportEditor', () => {
     const wrapper = mount(SemanticImportEditor, { props: { candidate } })
     expect(wrapper.find('[data-test="toc-mode-badge"]').exists()).toBe(false)
   })
+
+  it('renders sandbox audit panel cleanly with scenarios, honesty badge, IRPatch rounds, teacher banner, and gaps', () => {
+    const candidate = baseCandidate({
+      placeholders: [{ node_id: 'ph1', code: 'source_equation_omml', kind: 'equation_omml', part: 'word/document.xml', location: '/p1/m:oMath', paragraph_index: 3, preview: 'x=1' }],
+    })
+    const sandboxReport = {
+      repair_status: 'partial_repair',
+      rounds_executed: 2,
+      max_rounds: 2,
+      layout_verification: 'skipped_no_runner',
+      requires_teacher_confirmation: true,
+      recommended_sample_placeholder_ids: ['ph1'],
+      final_scenarios: [
+        { scenario: 'normal', status: 'pass', passed_count: 100, failed_count: 0, blocking_failures: [], layout_notices: [{ code: 'master.layout_receipt' }] },
+        { scenario: 'stress', status: 'pass', passed_count: 250, failed_count: 0, blocking_failures: [], layout_notices: [] },
+        { scenario: 'dynamic_edit', status: 'fail', passed_count: 90, failed_count: 1, blocking_failures: [{ code: 'master.project_sections', object: 'sec' }], layout_notices: [] },
+      ],
+      rounds: [
+        {
+          round_index: 1,
+          source: 'deterministic',
+          status: 'applied',
+          before_blocking_count: 2,
+          after_blocking_count: 1,
+          accepted_ops: [{ op: 'add_instruction_removal', reason: 'strip hint' }],
+          rejected_ops: [],
+          revert_reason: '',
+        },
+        {
+          round_index: 2,
+          source: 'llm',
+          status: 'reverted',
+          before_blocking_count: 1,
+          after_blocking_count: 2,
+          accepted_ops: [{ op: 'set_chapter_policy_mode', reason: 'try fixed' }],
+          rejected_ops: [{ op: 'add_cover_slot', reason: 'unknown_node_id' }],
+          revert_reason: 'introduced_new_codes:master.regressed',
+        },
+      ],
+    }
+    const wrapper = mount(SemanticImportEditor, {
+      props: {
+        candidate,
+        confirmedSamplePlaceholderIds: [],
+        sandboxReport,
+        gapEntries: [{ gap_code: 'source_equation_omml', category: 'object', severity: 'blocker', occurrences: 1, remediation_hint: 'Review OMML.' }],
+        pageVisualAssist: { enabled: true, status: 'unavailable_no_renderer', pages_inspected: 0, hints: [] },
+        recommendedSamplePlaceholderIds: ['ph1'],
+        requiresTeacherConfirmation: true,
+      },
+    })
+    expect(wrapper.get('[data-test="sandbox-repair-status"]').text()).toContain('semanticImport.sandbox.statusPartial')
+    expect(wrapper.get('[data-test="sandbox-rounds-badge"]').text()).toContain('"executed":2')
+    expect(wrapper.get('[data-test="sandbox-layout-badge"]').text()).toContain('semanticImport.sandbox.layoutSkipped')
+    expect(wrapper.find('[data-test="sandbox-layout-honesty-note"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="sandbox-scenario-normal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="sandbox-scenario-stress"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="sandbox-scenario-dynamic_edit"]').text()).toContain('master.project_sections')
+    expect(wrapper.get('[data-test="sandbox-round-1"]').text()).toContain('add_instruction_removal')
+    expect(wrapper.get('[data-test="sandbox-round-2"]').get('[data-test="sandbox-revert-reason"]').text()).toContain('introduced_new_codes:master.regressed')
+    expect(wrapper.get('[data-test="sandbox-visual-assist"]').text()).toContain('unavailable_no_renderer')
+    expect(wrapper.get('[data-test="sandbox-gap-entries"]').text()).toContain('source_equation_omml')
+    // Teacher advisory banner appears AND checkbox MUST remain unchecked (never auto-confirmed).
+    expect(wrapper.get('[data-test="teacher-confirmation-advisory"]').text()).toContain('ph1')
+    expect(wrapper.get('[data-test="sample-placeholders"] input[type="checkbox"]').element.checked).toBe(false)
+  })
+
+  it('omits sandbox audit panel when sandboxReport is null', () => {
+    const wrapper = mount(SemanticImportEditor, { props: { candidate: baseCandidate(), sandboxReport: null } })
+    expect(wrapper.find('[data-test="sandbox-audit-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="teacher-confirmation-advisory"]').exists()).toBe(false)
+  })
 })

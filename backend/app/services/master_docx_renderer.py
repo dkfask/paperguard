@@ -1047,7 +1047,7 @@ def preserved_declaration_nodes(source_root, profile, heading, *, source_heading
     return kept
 
 
-def render_master_docx(project, template, out_path: str, *, source_path: str):
+def render_master_docx(project, template, out_path: str, *, source_path: str, skip_layout_refresh: bool = False):
     source = Path(source_path).read_bytes()
     profile = verify_profile(template, source)
     source = commentless_source(source)
@@ -1332,5 +1332,6 @@ def render_master_docx(project, template, out_path: str, *, source_path: str):
     with zipfile.ZipFile(out_path,"w",zipfile.ZIP_DEFLATED) as output:
         for name, payload in parts.items():
             output.writestr(name,payload)
-    from app.services.office_layout import refresh_master_layout
-    refresh_master_layout(Path(out_path), project, profile)
+    if not skip_layout_refresh:
+        from app.services.office_layout import refresh_master_layout
+        refresh_master_layout(Path(out_path), project, profile)

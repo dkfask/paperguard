@@ -5,6 +5,10 @@ const api = vi.hoisted(() => ({
   fetchTemplates: vi.fn(),
   deleteTemplateApi: vi.fn(),
   parseDocumentTemplate: vi.fn(),
+  createTemplateImportJob: vi.fn(),
+  fetchTemplateImportJob: vi.fn(),
+  retryTemplateImportJob: vi.fn(),
+  fetchTemplateCapabilityGaps: vi.fn(),
   confirmDocumentTemplateCandidate: vi.fn(),
   publishPaperTemplateFromCandidate: vi.fn(),
   stripTemplateComments: vi.fn(),
@@ -85,6 +89,17 @@ describe('Templates', () => {
     api.fetchTemplates.mockResolvedValue([template])
     api.deleteTemplateApi.mockResolvedValue(undefined)
     api.parseDocumentTemplate.mockResolvedValue(templateCandidate())
+    // Simulate backend without /import-jobs so existing sync-parse regression tests exercise the fallback path.
+    const unavailable = new Error('not found')
+    unavailable.status = 404
+    api.createTemplateImportJob.mockRejectedValue(unavailable)
+    api.fetchTemplateImportJob.mockResolvedValue({ status: 'succeeded', stage: 'succeeded', progress_pct: 100 })
+    api.retryTemplateImportJob.mockResolvedValue({ status: 'queued', stage: 'queued', progress_pct: 0 })
+    api.fetchTemplateCapabilityGaps.mockResolvedValue({
+      scope: { org_id: '', operating_unit_id: null, days: 30 },
+      summary: { total_imports_analyzed: 0, imports_with_blockers: 0, total_gap_occurrences: 0, unique_gap_codes: 0, blocker_gap_codes: 0 },
+      items: [],
+    })
     api.confirmDocumentTemplateCandidate.mockImplementation(async candidate => ({ ...candidate, status: 'confirmed' }))
     api.publishPaperTemplateFromCandidate.mockResolvedValue({ template: { id: 'published-template' } })
   })
@@ -107,6 +122,45 @@ describe('Templates', () => {
 
     expect(api.deleteTemplateApi).toHaveBeenCalledWith('custom-template')
     expect(api.fetchTemplates).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores a delayed poll response after a newer import job is selected', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const deferredPoll = {}
+    api.createTemplateImportJob
+      .mockResolvedValueOnce({ job_id: 'job-old', status: 'queued' })
+      .mockResolvedValueOnce({ job_id: 'job-new', status: 'queued' })
+    api.fetchTemplateImportJob.mockImplementationOnce(jobId => {
+      expect(jobId).toBe('job-old')
+      return new Promise(resolve => { deferredPoll.resolve = resolve })
+    })
+    const wrapper = mountTemplates()
+    await flushPromises()
+    const input = wrapper.get('[data-test="template-import-file"]')
+    const oldFile = new File(['old'], 'old.docx')
+    Object.defineProperty(input.element, 'files', { value: [oldFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(api.fetchTemplateImportJob).toHaveBeenCalledWith('job-old')
+
+    const newFile = new File(['new'], 'new.docx')
+    Object.defineProperty(input.element, 'files', { value: [newFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+
+    deferredPoll.resolve({
+      job_id: 'job-old', status: 'succeeded', stage: 'succeeded', progress_pct: 100,
+      parse_result: templateCandidate({ candidate_id: 'stale-candidate', filename: 'old.docx' }),
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="import-job-banner"]').classes()).toContain('queued')
+    expect(wrapper.get('[data-test="import-job-stage"]').text()).toBe('templates.importJob.stageQueued')
+    expect(wrapper.find('[data-test="import-job-open-preview"]').exists()).toBe(false)
+    expect(api.fetchTemplateImportJob).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 
   async function importPreview(candidate = templateCandidate()) {

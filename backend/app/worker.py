@@ -10,6 +10,7 @@ import time
 from app.db import Store
 from app.core.context import RequestContext
 from app.core.structured_logging import log_event
+from app.services.template_import_jobs import consume_template_import_jobs
 from app.services.wechat_push import deliver_wechat_push
 from app.services.workflow_jobs import (
     consume_archive_jobs,
@@ -38,6 +39,7 @@ def run_once(store: Store | None = None) -> dict:
     archives = consume_archive_jobs(store, consumer_id=consumer_id)
     exports = consume_project_export_jobs(store, consumer_id=consumer_id)
     document_renders = consume_document_render_jobs(store, consumer_id=consumer_id)
+    template_imports = consume_template_import_jobs(store, consumer_id=consumer_id)
     outbox = consume_in_app_outbox(store, consumer_id=consumer_id)
     wechat_pushes = deliver_wechat_push(store, consumer_id=consumer_id)
     return {
@@ -45,6 +47,7 @@ def run_once(store: Store | None = None) -> dict:
         "archives": archives,
         "exports": exports,
         "document_renders": document_renders,
+        "template_imports": template_imports,
         "outbox": outbox,
         "wechat_pushes": wechat_pushes,
     }
@@ -69,6 +72,8 @@ def main() -> None:
                 exports_succeeded=len(result["exports"]["succeeded"]),
                 document_renders_claimed=result["document_renders"]["claimed"],
                 document_renders_succeeded=len(result["document_renders"]["succeeded"]),
+                template_imports_claimed=result["template_imports"]["claimed"],
+                template_imports_succeeded=len(result["template_imports"]["succeeded"]),
                 outbox_claimed=result["outbox"]["claimed"],
                 outbox_delivered=len(result["outbox"]["delivered"]),
             )

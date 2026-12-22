@@ -105,6 +105,84 @@
       </label>
     </section>
 
+    <section v-if="sandboxReport" class="sandbox-audit-section" data-test="sandbox-audit-panel">
+      <h4>{{ t('semanticImport.sandbox.title') }}</h4>
+      <div class="sandbox-badges">
+        <span class="badge" :class="repairStatusClass" data-test="sandbox-repair-status">{{ repairStatusLabel }}</span>
+        <span class="badge badge-neutral" data-test="sandbox-rounds-badge">{{ t('semanticImport.sandbox.roundsLabel', { executed: sandboxReport.rounds_executed ?? 0, max: sandboxReport.max_rounds ?? 2 }) }}</span>
+        <span class="badge" :class="layoutBadgeClass" data-test="sandbox-layout-badge">{{ layoutBadgeLabel }}</span>
+      </div>
+      <p v-if="sandboxReport.layout_verification === 'skipped_no_runner'" class="layout-honesty-note" data-test="sandbox-layout-honesty-note">{{ t('semanticImport.sandbox.layoutHonestyNote') }}</p>
+
+      <div v-if="sandboxScenarios.length" class="sandbox-scenarios" data-test="sandbox-scenarios">
+        <article v-for="sc in sandboxScenarios" :key="sc.scenario" class="scenario-card" :class="sc.status" :data-test="'sandbox-scenario-' + sc.scenario">
+          <div class="scenario-head">
+            <strong>{{ scenarioLabel(sc.scenario) }}</strong>
+            <span class="scenario-status-dot" :class="sc.status">{{ sc.status }}</span>
+          </div>
+          <div class="scenario-metrics">
+            <span>{{ t('semanticImport.sandbox.passedCount', { count: sc.passed_count ?? 0 }) }}</span>
+            <span>{{ t('semanticImport.sandbox.blockingCount', { count: (sc.blocking_failures || []).length }) }}</span>
+            <span>{{ t('semanticImport.sandbox.layoutNoticesCount', { count: (sc.layout_notices || []).length }) }}</span>
+          </div>
+          <ul v-if="(sc.blocking_failures || []).length" class="scenario-failures">
+            <li v-for="(fail, idx) in sc.blocking_failures" :key="fail.code + ':' + idx">
+              <code>{{ fail.code }}</code><span v-if="fail.object"> · {{ fail.object }}</span>
+            </li>
+          </ul>
+        </article>
+      </div>
+
+      <div v-if="sandboxRounds.length" class="sandbox-rounds" data-test="sandbox-repair-rounds">
+        <h5>{{ t('semanticImport.sandbox.auditTitle') }}</h5>
+        <article v-for="round in sandboxRounds" :key="round.round_index" class="round-card" :class="round.status" :data-test="'sandbox-round-' + round.round_index">
+          <div class="round-head">
+            <strong>{{ t('semanticImport.sandbox.roundLabel', { round: round.round_index }) }}</strong>
+            <span class="badge badge-neutral">{{ roundSourceLabel(round.source) }}</span>
+            <span class="badge" :class="round.status === 'applied' ? 'badge-llm' : (round.status === 'reverted' ? 'badge-error' : 'badge-neutral')">{{ roundStatusLabel(round.status) }}</span>
+            <span class="round-delta">{{ t('semanticImport.sandbox.beforeAfter', { before: round.before_blocking_count ?? 0, after: round.after_blocking_count ?? 0 }) }}</span>
+          </div>
+          <p v-if="round.status === 'reverted' && round.revert_reason" class="revert-reason" data-test="sandbox-revert-reason">{{ t('semanticImport.sandbox.revertReason', { reason: round.revert_reason }) }}</p>
+          <div v-if="(round.accepted_ops || []).length" class="round-ops">
+            <span>{{ t('semanticImport.sandbox.acceptedOps', { count: round.accepted_ops.length }) }}</span>
+            <ul>
+              <li v-for="(op, idx) in round.accepted_ops" :key="idx"><code>{{ op.op }}</code><span v-if="op.reason"> · {{ op.reason }}</span></li>
+            </ul>
+          </div>
+          <div v-if="(round.rejected_ops || []).length" class="round-ops rejected">
+            <span>{{ t('semanticImport.sandbox.rejectedOps', { count: round.rejected_ops.length }) }}</span>
+            <ul>
+              <li v-for="(op, idx) in round.rejected_ops" :key="idx"><code>{{ op.op }}</code> · {{ op.reason }}</li>
+            </ul>
+          </div>
+        </article>
+      </div>
+
+      <div v-if="visualAssistSummary" class="visual-assist-box" data-test="sandbox-visual-assist">
+        <strong>{{ t('semanticImport.sandbox.visualAssistTitle') }}:</strong>
+        <span>{{ visualAssistSummary }}</span>
+      </div>
+
+      <div v-if="sandboxGapEntries.length" class="sandbox-gaps" data-test="sandbox-gap-entries">
+        <h5>{{ t('semanticImport.sandbox.gapsTitle') }} ({{ sandboxGapEntries.length }})</h5>
+        <ul>
+          <li v-for="(entry, idx) in sandboxGapEntries" :key="entry.gap_code + ':' + idx" class="sandbox-gap-item">
+            <span class="gap-sev-pill" :class="'sev-' + entry.severity">{{ entry.severity }}</span>
+            <code>{{ entry.gap_code }}</code>
+            <span>{{ entry.remediation_hint }}</span>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section v-if="showTeacherConfirmBanner" class="teacher-confirm-banner" data-test="teacher-confirmation-advisory" role="status">
+      <strong>{{ t('semanticImport.sandbox.teacherConfirmTitle') }}</strong>
+      <p>{{ t('semanticImport.sandbox.teacherConfirmBody') }}</p>
+      <ul v-if="effectiveRecommendedPlaceholderIds.length">
+        <li v-for="id in effectiveRecommendedPlaceholderIds" :key="id"><code>{{ id }}</code></li>
+      </ul>
+    </section>
+
     <section v-if="placeholderCandidates.length" class="sample-placeholders-section" data-test="sample-placeholders">
       <h4>{{ t('semanticImport.placeholdersTitle') }} ({{ placeholderCandidates.length }})</h4>
       <p class="placeholders-note">{{ t('semanticImport.placeholdersNote') }}</p>
@@ -128,6 +206,11 @@ const props = defineProps({
   busy: { type: Boolean, default: false },
   resolvedConflicts: { type: Object, default: () => ({}) },
   captionPolicy: { type: Object, default: null },
+  sandboxReport: { type: Object, default: null },
+  gapEntries: { type: Array, default: () => [] },
+  pageVisualAssist: { type: Object, default: null },
+  recommendedSamplePlaceholderIds: { type: Array, default: () => [] },
+  requiresTeacherConfirmation: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:chapterPolicyMode', 'update:confirmedSamplePlaceholderIds', 'update:semanticIr', 'update:resolvedConflicts', 'update:captionPolicy'])
 const { t } = useI18n()
@@ -140,6 +223,69 @@ const attempts = computed(() => extensions.value.attempts || 0)
 const conflicts = computed(() => extensions.value.conflicts_for_teacher || [])
 const gaps = computed(() => extensions.value.unsupported_gaps || [])
 const placeholderCandidates = computed(() => props.candidate?.admission_assessment?.sample_placeholder_candidates || [])
+const sandboxScenarios = computed(() => props.sandboxReport?.final_scenarios || props.sandboxReport?.initial_scenarios || [])
+const sandboxRounds = computed(() => props.sandboxReport?.rounds || [])
+const sandboxGapEntries = computed(() => (Array.isArray(props.gapEntries) && props.gapEntries.length ? props.gapEntries : []))
+const effectiveRecommendedPlaceholderIds = computed(() => {
+  if (props.recommendedSamplePlaceholderIds?.length) return props.recommendedSamplePlaceholderIds
+  return props.sandboxReport?.recommended_sample_placeholder_ids || []
+})
+const showTeacherConfirmBanner = computed(() => Boolean(
+  props.requiresTeacherConfirmation
+  || props.sandboxReport?.requires_teacher_confirmation
+  || effectiveRecommendedPlaceholderIds.value.length,
+))
+const repairStatusLabel = computed(() => ({
+  clean_initial: t('semanticImport.sandbox.statusClean'),
+  repaired: t('semanticImport.sandbox.statusRepaired'),
+  partial_repair: t('semanticImport.sandbox.statusPartial'),
+  unrepaired: t('semanticImport.sandbox.statusUnrepaired'),
+}[props.sandboxReport?.repair_status] || props.sandboxReport?.repair_status || ''))
+const repairStatusClass = computed(() => {
+  const st = props.sandboxReport?.repair_status
+  if (st === 'clean_initial' || st === 'repaired') return 'badge-llm'
+  if (st === 'partial_repair') return 'badge-fallback'
+  return 'badge-error'
+})
+const layoutBadgeLabel = computed(() => ({
+  verified: t('semanticImport.sandbox.layoutVerified'),
+  skipped_no_runner: t('semanticImport.sandbox.layoutSkipped'),
+  failed: t('semanticImport.sandbox.layoutFailed'),
+}[props.sandboxReport?.layout_verification] || t('semanticImport.sandbox.layoutSkipped')))
+const layoutBadgeClass = computed(() => {
+  const st = props.sandboxReport?.layout_verification
+  if (st === 'verified') return 'badge-llm'
+  if (st === 'failed') return 'badge-error'
+  return 'badge-fallback'
+})
+const visualAssistSummary = computed(() => {
+  const va = props.pageVisualAssist
+  if (!va) return ''
+  if (!va.enabled || va.status === 'disabled') return ''
+  if (va.status === 'ok') return t('semanticImport.sandbox.visualAssistPages', { pages: va.pages_inspected ?? 0, hints: (va.hints || []).length })
+  return t('semanticImport.sandbox.visualAssistUnavailable', { status: va.status })
+})
+function scenarioLabel(name) {
+  return ({
+    normal: t('semanticImport.sandbox.scenarioNormal'),
+    stress: t('semanticImport.sandbox.scenarioStress'),
+    dynamic_edit: t('semanticImport.sandbox.scenarioDynamic'),
+  }[name] || name)
+}
+function roundSourceLabel(src) {
+  return ({
+    deterministic: t('semanticImport.sandbox.sourceDeterministic'),
+    llm: t('semanticImport.sandbox.sourceLlm'),
+    combined: t('semanticImport.sandbox.sourceCombined'),
+  }[src] || src)
+}
+function roundStatusLabel(st) {
+  return ({
+    applied: t('semanticImport.sandbox.roundApplied'),
+    reverted: t('semanticImport.sandbox.roundReverted'),
+    no_ops: t('semanticImport.sandbox.roundNoOps'),
+  }[st] || st)
+}
 
 const FIGURE_PATTERNS = ['图 {chapter}.{index}', '图 {chapter}-{index}', '图 {index}', 'Figure {chapter}.{index}', 'Figure {chapter}-{index}', 'Figure {index}']
 const TABLE_PATTERNS = ['表 {chapter}.{index}', '表 {chapter}-{index}', '表 {index}', 'Table {chapter}.{index}', 'Table {chapter}-{index}', 'Table {index}']
@@ -352,5 +498,159 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.sandbox-audit-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface-container-low, #f8fafc);
+  display: grid;
+  gap: 10px;
+}
+.sandbox-audit-section h4,
+.sandbox-audit-section h5 {
+  margin: 0;
+}
+.sandbox-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.badge-neutral {
+  background: var(--surface-variant, #eef1f4);
+  color: var(--on-surface-variant, #374151);
+}
+.badge-error {
+  background: var(--error-container, #fee2e2);
+  color: var(--error, #991b1b);
+}
+.layout-honesty-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+.sandbox-scenarios {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+.scenario-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface, #fff);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.scenario-card.fail,
+.scenario-card.error {
+  border-color: var(--error, #b3261e);
+}
+.scenario-head,
+.round-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.scenario-status-dot {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+}
+.scenario-status-dot.pass {
+  color: #166534;
+}
+.scenario-status-dot.fail,
+.scenario-status-dot.error {
+  color: var(--error, #b3261e);
+}
+.scenario-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--on-surface-variant);
+  font-size: 11px;
+}
+.scenario-failures,
+.round-ops ul,
+.sandbox-gaps ul,
+.teacher-confirm-banner ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.sandbox-rounds {
+  display: grid;
+  gap: 8px;
+}
+.round-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface, #fff);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.round-card.reverted {
+  border-color: var(--error, #b3261e);
+}
+.round-delta {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--on-surface-variant);
+}
+.revert-reason {
+  margin: 0;
+  font-size: 12px;
+  color: var(--error, #991b1b);
+}
+.round-ops.rejected {
+  color: var(--on-surface-variant);
+}
+.teacher-confirm-banner {
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--warning-container, #fef3c7);
+  color: var(--on-warning-container, #78350f);
+  font-size: 12px;
+}
+.teacher-confirm-banner p {
+  margin: 4px 0 0;
+}
+.visual-assist-box {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sandbox-gap-item {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.gap-sev-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.gap-sev-pill.sev-blocker {
+  background: var(--error-container, #fee2e2);
+  color: var(--error, #991b1b);
+}
+.gap-sev-pill.sev-warning {
+  background: var(--warning-container, #fef3c7);
+  color: #92400e;
+}
+.gap-sev-pill.sev-info {
+  background: var(--primary-fixed, #dbeafe);
+  color: var(--primary, #1d4ed8);
 }
 </style>
