@@ -527,3 +527,140 @@ def test_request_time_guard_blocks_legacy_saved_private_config(monkeypatch):
     assert resp.status_code == 400, f"应被出站校验 400 拦下，实际 {resp.status_code}: {resp.text}"
     detail = resp.text
     assert "回环" in detail or "内网" in detail, detail
+
+
+def test_anthropic_http_402_records_402_failed_final_without_tripping_breaker(
+    tmp_path, monkeypatch
+):
+    import socket
+    import uuid
+    import httpx as _httpx
+    from fastapi import HTTPException
+    from app.db import Store
+
+    db_path = tmp_path / "ai_402.db"
+    monkeypatch.setenv("PAPERGUARD_DB_PATH", str(db_path))
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_THRESHOLD", "1")
+    store = Store()
+    user = {
+        "id": f"u-402-{uuid.uuid4().hex[:6]}",
+        "username": f"user402_{uuid.uuid4().hex[:6]}",
+        "role": "teacher",
+        "display_name": "Test Teacher",
+        "status": "active",
+        "password_hash": "x",
+        "salt": "y",
+        "created_at": "2026-12-23T00:00:00+00:00",
+    }
+    store.save_user(user)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def mock_post(url, json=None, headers=None):
+        return _httpx.Response(
+            402,
+            json={"error": {"message": "insufficient balance (1008)"}},
+        )
+
+    client_mock = unittest.mock.MagicMock()
+    client_mock.__enter__.return_value.post = mock_post
+    monkeypatch.setattr(_httpx, "Client", lambda **kw: client_mock)
+
+    cfg = {
+        "base_url": "https://api.minimax.cn/anthropic",
+        "api_key": "sk-test-secret-never-logged",
+        "model": "MiniMax-M3",
+    }
+    with pytest.raises(HTTPException) as exc:
+        ai_module._metered_chat(
+            store,
+            user,
+            cfg,
+            [{"role": "user", "content": "hi"}],
+            0.0,
+            action="template_semantic_compile",
+            source="system",
+        )
+    assert exc.value.status_code == 402
+    assert "insufficient balance (1008)" in str(exc.value.detail)
+    assert "sk-test-secret-never-logged" not in str(exc.value.detail)
+
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT status, reservation_status, error_code FROM ai_requests").fetchall()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == ("failed_final", "consumed", "402")
+
+    # Breaker must NOT have opened on 402 (threshold=1).
+    allowed, _reason = ai_module.ai_breaker.allow(ai_module._breaker_key(cfg))
+    assert allowed is True
+
+
+def test_upstream_http_401_does_not_return_raw_401_and_records_specific_code(
+    tmp_path, monkeypatch
+):
+    import socket
+    import uuid
+    import httpx as _httpx
+    from fastapi import HTTPException
+    from app.db import Store
+
+    db_path = tmp_path / "ai_401.db"
+    monkeypatch.setenv("PAPERGUARD_DB_PATH", str(db_path))
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_THRESHOLD", "1")
+    store = Store()
+    user = {
+        "id": f"u-401-{uuid.uuid4().hex[:6]}",
+        "username": f"user401_{uuid.uuid4().hex[:6]}",
+        "role": "teacher",
+        "display_name": "Test Teacher",
+        "status": "active",
+        "password_hash": "x",
+        "salt": "y",
+        "created_at": "2026-12-23T00:00:00+00:00",
+    }
+    store.save_user(user)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def mock_post(url, json=None, headers=None):
+        return _httpx.Response(401, json={"error": {"message": "invalid api key"}})
+
+    client_mock = unittest.mock.MagicMock()
+    client_mock.__enter__.return_value.post = mock_post
+    monkeypatch.setattr(_httpx, "Client", lambda **kw: client_mock)
+
+    cfg = {
+        "base_url": "https://api.example.com/v1",
+        "api_key": "sk-bad-secret-never-logged",
+        "model": "m",
+    }
+    with pytest.raises(HTTPException) as exc:
+        ai_module._metered_chat(
+            store,
+            user,
+            cfg,
+            [{"role": "user", "content": "hi"}],
+            0.0,
+            action="template_semantic_compile",
+            source="system",
+        )
+    assert exc.value.status_code == 502
+    assert exc.value.detail["code"] == "AI_UPSTREAM_HTTP_401"
+    assert exc.value.detail["upstream_status"] == 401
+    assert "sk-bad-secret-never-logged" not in str(exc.value.detail)
+
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT status, reservation_status, error_code FROM ai_requests").fetchall()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == ("failed_final", "consumed", "AI_UPSTREAM_HTTP_401")
+
+    allowed, _reason = ai_module.ai_breaker.allow(ai_module._breaker_key(cfg))
+    assert allowed is True

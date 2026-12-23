@@ -467,6 +467,37 @@ def _parse_ir(raw_text: str) -> TemplateSemanticIR:
     return TemplateSemanticIR.model_validate(value)
 
 
+def _classify_non_retryable_ai_error(exc: Exception) -> str | None:
+    """Return an actionable fallback reason if an AI error must not be retried."""
+    status_code = getattr(exc, "status_code", None)
+    detail = getattr(exc, "detail", None)
+    upstream_status = detail.get("upstream_status") if isinstance(detail, dict) else None
+    detail_code = str(detail.get("code") or "") if isinstance(detail, dict) else ""
+    if isinstance(detail, dict):
+        message = str(detail.get("message") or detail.get("detail") or detail_code or exc).strip()
+    elif detail is not None:
+        message = str(detail).strip()
+    else:
+        message = str(exc).strip()
+    if status_code == 402 or upstream_status == 402 or detail_code == "AI_UPSTREAM_HTTP_402":
+        return f"ai_billing_error (HTTP 402): {message}"
+    if (
+        status_code in {401, 403}
+        or upstream_status in {401, 403}
+        or detail_code in {"AI_UPSTREAM_HTTP_401", "AI_UPSTREAM_HTTP_403"}
+    ):
+        code = (
+            status_code
+            if status_code in {401, 403}
+            else (upstream_status or detail_code.rsplit("_", 1)[-1])
+        )
+        return f"ai_auth_error (HTTP {code}): {message}"
+    lowered = message.lower()
+    if "insufficient balance" in lowered or "http 402" in lowered:
+        return f"ai_billing_error (HTTP 402): {message}"
+    return None
+
+
 def compile_template_ir(
     bundle: TemplateFactBundle,
     *,
@@ -497,6 +528,12 @@ def compile_template_ir(
             raw_text = ai_completion(messages)
             ir = _parse_ir(raw_text)
         except Exception as exc:  # noqa: BLE001 - any AI/parse/schema failure retries once, then falls back
+            non_retryable = _classify_non_retryable_ai_error(exc)
+            if non_retryable is not None:
+                return TemplateCompileResult(
+                    ir=build_deterministic_fallback_ir(bundle), compiler_mode="deterministic_fallback",
+                    fallback_reason=non_retryable, grounding_errors=[non_retryable], attempts=attempts,
+                )
             last_errors = [f"parse_or_schema_error: {exc}"]
             if attempt == 0:
                 continue

@@ -4,6 +4,7 @@ capability gap radar.
 """
 from __future__ import annotations
 
+import copy
 import io
 import json
 import uuid
@@ -882,3 +883,166 @@ def test_worker_overrides_drifted_tenant_even_for_org_only_job(tmp_path: Path, m
     cand_rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, result["candidate_id"])
     assert cand_rec is not None
     assert cand_rec["organization_context"] == {"school_id": "org-a", "college_id": "ou-a1"}
+
+
+def test_compact_sandbox_summary_is_idempotent_without_mutating_input():
+    raw_report = {
+        "repair_status": "clean_initial",
+        "rounds_executed": 0,
+        "initial_blocking_count": 0,
+        "final_blocking_count": 0,
+        "layout_verification": "verified",
+        "requires_teacher_confirmation": False,
+        "final_scenarios": [
+            {
+                "scenario": "normal",
+                "status": "pass",
+                "passed_count": 2105,
+                "failed_count": 0,
+                "layout_verification": "verified",
+                "extra_private": "ignored",
+            },
+            {
+                "scenario": "stress",
+                "status": "pass",
+                "passed_count": 3820,
+                "failed_count": 0,
+                "layout_verification": "verified",
+            },
+            {
+                "scenario": "dynamic_edit",
+                "status": "pass",
+                "passed_count": 2328,
+                "failed_count": 0,
+                "layout_verification": "verified",
+            },
+        ],
+    }
+    first = tij.compact_sandbox_summary(raw_report)
+    assert first is not None
+    assert len(first["scenarios"]) == 3
+    snapshot = copy.deepcopy(first)
+    second = tij.compact_sandbox_summary(first)
+    assert second == first
+    assert second is not first
+    assert second["scenarios"] is not first["scenarios"]
+    assert first == snapshot
+
+
+def test_import_job_writing_profile_confirm_publish_roundtrip_preserves_sandbox_summary(
+    tmp_path: Path, monkeypatch
+):
+    from app.services.source_template_profile import digest
+
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user("admin-roundtrip", "admin")
+    store.save_user({
+        **admin,
+        "password_hash": "x", "salt": "y", "created_at": "2026-12-23T00:00:00+00:00",
+    })
+    client = TestClient(app)
+
+    with _client_for(store, admin):
+        fixture_bytes = (
+            Path(__file__).resolve().parent / "fixtures" / "templates" / "admissible.docx"
+        ).read_bytes()
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={
+                "file": (
+                    "admissible.docx",
+                    fixture_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            data={"run_sandbox": "true", "enable_visual_assist": "false"},
+        )
+        assert enq.status_code == 202, enq.text
+        job_id = enq.json()["job_id"]
+
+        worker_result = run_once(store)
+        assert job_id in worker_result["template_imports"]["succeeded"]
+
+        polled = client.get(f"/api/templates/import-jobs/{job_id}")
+        assert polled.status_code == 200, polled.text
+        data = polled.json()
+        parse_result = data["parse_result"]
+        original_summary = parse_result["definition"]["extensions"]["sandbox_summary"]
+        assert original_summary["scenarios"], "expected populated sandbox_summary.scenarios"
+        assert not parse_result["admission_assessment"].get("blockers")
+
+        # 1. Preview then non-preview writing-profile preparation
+        spec_sha = (
+            (parse_result["definition"]["extensions"].get("writing_specification") or {}).get(
+                "specification_sha256"
+            )
+            or ""
+        )
+        preview = client.post(
+            "/api/templates/parse/writing-profile",
+            json={
+                "candidate": parse_result,
+                "confirmation": {"expected_specification_sha256": spec_sha},
+                "preview_only": True,
+            },
+        )
+        assert preview.status_code == 200, preview.text
+        preview_cand = preview.json()["candidate"]
+
+        # Simulate JS integral float -> int round-trip before non-preview call
+        js_cand = json.loads(json.dumps(preview_cand))
+        prepared = client.post(
+            "/api/templates/parse/writing-profile",
+            json={
+                "candidate": js_cand,
+                "confirmation": {
+                    "expected_specification_sha256": spec_sha,
+                    "accept_recommended": True,
+                    "accept_new_object_defaults": True,
+                    "remove_template_instructions": True,
+                },
+                "preview_only": False,
+            },
+        )
+        assert prepared.status_code == 200, prepared.text
+        prepared_cand = prepared.json()["candidate"]
+        assert prepared_cand["definition"]["extensions"]["sandbox_summary"] == original_summary
+
+        # 2. Confirm with client omitting/tampering sandbox_summary
+        tampered_cand = copy.deepcopy(prepared_cand)
+        tampered_cand["definition"]["extensions"]["sandbox_summary"] = {
+            "repair_status": "tampered",
+            "scenarios": [],
+        }
+        confirm = client.post("/api/templates/parse/confirm", json=tampered_cand)
+        assert confirm.status_code == 200, confirm.text
+        confirmed = confirm.json()
+        assert confirmed["status"] == "confirmed"
+        assert confirmed["definition"]["extensions"]["sandbox_summary"] == original_summary
+
+        rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, confirmed["candidate_id"])
+        assert rec is not None
+        evidence = rec["prepared_trial_evidence"]
+        assert evidence["candidate_definition_sha256"] == digest(confirmed["definition"])
+
+        # 3. Publish succeeds (HTTP 200) instead of 409
+        publish = client.post(
+            "/api/templates/parse/publish",
+            json={"candidate_id": confirmed["candidate_id"]},
+        )
+        assert publish.status_code == 200, publish.text
+        published = publish.json()
+        assert published["template"]["id"] == confirmed["template_id"]
+
+        # 4. Confirmed candidate cannot be re-prepared even if client sends stale status
+        stale_cand = copy.deepcopy(prepared_cand)
+        stale_cand["status"] = "needs_confirmation"
+        rejected = client.post(
+            "/api/templates/parse/writing-profile",
+            json={
+                "candidate": stale_cand,
+                "confirmation": {"expected_specification_sha256": spec_sha},
+                "preview_only": True,
+            },
+        )
+        assert rejected.status_code == 409, rejected.text

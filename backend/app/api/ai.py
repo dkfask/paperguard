@@ -298,7 +298,7 @@ def _anthropic_completion(
         raise HTTPException(status_code=502, detail="无法连接 AI 服务, 请检查 Base URL") from exc
 
     if resp.status_code >= 400:
-        raise HTTPException(status_code=502, detail=_parse_error_detail(resp))
+        raise _upstream_http_error(resp)
     try:
         data = resp.json()
         return ai_usage_facts.completion(_anthropic_response_text(data), protocol="anthropic", data=data)
@@ -351,6 +351,35 @@ def _parse_error_detail(resp: httpx.Response) -> str:
     return f"AI 服务调用失败 (HTTP {resp.status_code})"
 
 
+def _upstream_http_error(resp: httpx.Response) -> HTTPException:
+    """将上游 HTTP 错误映射为准确的内部异常，避免把 401/402/403 误记为 unknown/502。"""
+    detail = _parse_error_detail(resp)
+    if resp.status_code == 402:
+        return HTTPException(status_code=402, detail=detail)
+    if resp.status_code in {401, 403}:
+        # 不向浏览器透传裸 401，避免前端拦截器误判为本系统登录态失效并强制登出。
+        return HTTPException(
+            status_code=502,
+            detail={
+                "code": f"AI_UPSTREAM_HTTP_{resp.status_code}",
+                "upstream_status": resp.status_code,
+                "message": detail,
+            },
+        )
+    return HTTPException(status_code=502, detail=detail)
+
+
+def _is_non_retryable_upstream_error(exc: HTTPException) -> bool:
+    if exc.status_code == 402:
+        return True
+    if isinstance(exc.detail, dict) and exc.detail.get("code") in {
+        "AI_UPSTREAM_HTTP_401",
+        "AI_UPSTREAM_HTTP_403",
+    }:
+        return True
+    return False
+
+
 def _breaker_key(cfg: dict) -> str:
     """隔离熔断状态，避免一个 BYOK 凭据拖垮其他租户。
 
@@ -389,8 +418,9 @@ def _chat_completion(
         raise HTTPException(status_code=503, detail={"code": "AI_UPSTREAM_CIRCUIT_OPEN", "message": reason})
     try:
         text = _dispatch_completion(cfg, messages, temperature, max_tokens)
-    except HTTPException:
-        ai_breaker.record_failure(key)
+    except HTTPException as exc:
+        if not _is_non_retryable_upstream_error(exc):
+            ai_breaker.record_failure(key)
         raise
     except Exception:
         ai_breaker.record_failure(key)
@@ -572,7 +602,7 @@ def _metered_chat(
         else:
             result = _chat_completion(cfg, messages, temperature, max_tokens=max_tokens)
     except HTTPException as exc:
-        unknown = exc.status_code in {502, 504}
+        unknown = exc.status_code in {502, 504} and not _is_non_retryable_upstream_error(exc)
         store.mark_ai_request_outcome(
             request_id, status="unknown" if unknown else "failed_final",
             reservation_status="unknown" if unknown else "consumed",
@@ -641,7 +671,7 @@ def _dispatch_completion(
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail="无法连接 AI 服务, 请检查 Base URL") from exc
         if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=_parse_error_detail(resp))
+            raise _upstream_http_error(resp)
         try:
             data = resp.json()
             text = data["choices"][0]["message"]["content"].strip()

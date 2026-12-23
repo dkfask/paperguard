@@ -211,7 +211,7 @@ def bind_candidate_for_confirmation(
         raise CandidateBindingError("候选身份不一致")
 
     immutable: dict[str, Any] = {"candidate_id": persisted.candidate_id}
-    for attribute in ("template_id", "spec_set_id", "source_asset"):
+    for attribute in ("template_id", "spec_set_id", "source_asset", "status"):
         if hasattr(persisted, attribute):
             immutable[attribute] = getattr(persisted, attribute)
     persisted_definition = getattr(persisted, "definition", None)

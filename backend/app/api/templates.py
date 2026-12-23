@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import shutil
 import tempfile
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -529,12 +531,22 @@ async def strip_template_comments(file: UploadFile = File(...),
         validate_docx_bytes(source.read_bytes())
         counters = strip_comments_from_docx(source, output)
         stem = Path(filename).stem
-        filename = f"{stem}-no-comments.docx"
+        download_name = f"{stem}-no-comments.docx"
+        # Starlette encodes response headers as latin-1. Keep a safe ASCII
+        # fallback and preserve the original Unicode name via RFC 5987.
+        ascii_stem = "".join(
+            ch if ch.isascii() and (ch.isalnum() or ch in "-_.") else "-"
+            for ch in stem
+        ).strip("-_.")
+        ascii_filename = f"{ascii_stem or 'template'}-no-comments.docx"
         return StreamingResponse(
             output.open("rb"),
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Disposition": (
+                    f'attachment; filename="{ascii_filename}"; '
+                    f"filename*=UTF-8''{quote(download_name, safe='')}"
+                ),
                 "X-PaperGuard-Removed-Comment-Parts": str(counters["parts"]),
                 "X-PaperGuard-Removed-Comment-Anchors": str(counters["anchors"]),
             },
@@ -1040,6 +1052,31 @@ def confirm_docx_template_candidate(candidate: TemplateParseCandidate,
             TemplateParseCandidate,
             manager,
         )
+        # Preserve server-owned sandbox_summary (compact, PII-free) before
+        # comparing against the trialled definition so omitted or tampered
+        # client payloads can neither erase scenarios nor forge summaries,
+        # without weakening any confirmation or admission gate.
+        persisted_ext = ((record.get("candidate") or {}).get("definition") or {}).get("extensions") or {}
+        if "sandbox_summary" in persisted_ext and persisted_ext.get("sandbox_summary") is not None:
+            raw_persisted_summary = persisted_ext["sandbox_summary"]
+            summary = None
+            if isinstance(raw_persisted_summary, dict):
+                if "final_scenarios" in raw_persisted_summary:
+                    from app.services.template_import_jobs import compact_sandbox_summary
+                    summary = compact_sandbox_summary(raw_persisted_summary)
+                if summary is None:
+                    summary = copy.deepcopy(raw_persisted_summary)
+            if summary is not None:
+                bound = bound.model_copy(update={
+                    "definition": bound.definition.model_copy(update={
+                        "extensions": {**bound.definition.extensions, "sandbox_summary": summary},
+                    }),
+                })
+        elif "sandbox_summary" in bound.definition.extensions:
+            extensions = {k: v for k, v in bound.definition.extensions.items() if k != "sandbox_summary"}
+            bound = bound.model_copy(update={
+                "definition": bound.definition.model_copy(update={"extensions": extensions}),
+            })
         # JavaScript serializes integral floats as integers. Restore the
         # server-owned, trialled definition when the submitted values are
         # equal, so that this harmless JSON round trip does not invalidate its
@@ -1049,20 +1086,6 @@ def confirm_docx_template_candidate(candidate: TemplateParseCandidate,
             prepared = TemplateParseCandidate.model_validate(record.get("candidate") or {})
             if bound.definition.model_dump(mode="json") == prepared.definition.model_dump(mode="json"):
                 bound = bound.model_copy(update={"definition": prepared.definition})
-        # Preserve server-owned sandbox_summary (compact, PII-free) without
-        # weakening any confirmation or admission gate.
-        persisted_ext = ((record.get("candidate") or {}).get("definition") or {}).get("extensions") or {}
-        if persisted_ext.get("sandbox_summary"):
-            from app.services.template_import_jobs import compact_sandbox_summary
-            summary = compact_sandbox_summary(persisted_ext.get("sandbox_summary"))
-            if summary is None and isinstance(persisted_ext.get("sandbox_summary"), dict):
-                summary = dict(persisted_ext["sandbox_summary"])
-            if summary is not None:
-                bound = bound.model_copy(update={
-                    "definition": bound.definition.model_copy(update={
-                        "extensions": {**bound.definition.extensions, "sandbox_summary": summary},
-                    }),
-                })
         bound = _refresh_candidate_admission(bound)
         admission = bound.admission_assessment
         if admission.get("blockers"):

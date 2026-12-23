@@ -378,11 +378,21 @@ def make_server_layout_refresh_fn() -> Callable[[bytes, dict[str, Any], Any], tu
 # ---------------------------------------------------------------------------
 
 def compact_sandbox_summary(sandbox_report: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Project a compact, strictly PII-free summary suitable for extensions."""
+    """Project a compact, strictly PII-free summary suitable for extensions.
+
+    Idempotent: accepts either a full sandbox report (``final_scenarios``) or
+    an already-compacted summary (``scenarios``) without mutating the input.
+    """
     if not isinstance(sandbox_report, dict) or not sandbox_report.get("repair_status"):
         return None
+    if isinstance(sandbox_report.get("final_scenarios"), list):
+        raw_scenarios = sandbox_report["final_scenarios"]
+    elif isinstance(sandbox_report.get("scenarios"), list):
+        raw_scenarios = sandbox_report["scenarios"]
+    else:
+        raw_scenarios = []
     scenarios = []
-    for item in sandbox_report.get("final_scenarios") or []:
+    for item in raw_scenarios:
         if not isinstance(item, dict):
             continue
         scenarios.append({
