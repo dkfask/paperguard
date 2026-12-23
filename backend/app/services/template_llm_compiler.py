@@ -467,6 +467,46 @@ def _parse_ir(raw_text: str) -> TemplateSemanticIR:
     return TemplateSemanticIR.model_validate(value)
 
 
+def _classify_non_retryable_ai_error(exc: Exception) -> str | None:
+    """Return an actionable fallback reason for structured HTTP billing/auth errors.
+
+    Only inspects structured HTTP/AI status codes and error codes; never
+    substring-matches arbitrary non-HTTP exception messages.
+    """
+    raw_status = getattr(exc, "status_code", None)
+    if not (isinstance(raw_status, int) and not isinstance(raw_status, bool)):
+        response = getattr(exc, "response", None)
+        resp_status = getattr(response, "status_code", None)
+        raw_status = resp_status if isinstance(resp_status, int) and not isinstance(resp_status, bool) else None
+    detail = getattr(exc, "detail", None)
+    upstream_status = None
+    detail_code = ""
+    if isinstance(detail, dict):
+        raw_upstream = detail.get("upstream_status")
+        if isinstance(raw_upstream, int) and not isinstance(raw_upstream, bool):
+            upstream_status = raw_upstream
+        detail_code = str(detail.get("code") or "")
+        message = str(detail.get("message") or detail.get("detail") or detail_code or exc).strip()
+    elif detail is not None:
+        message = str(detail).strip()
+    else:
+        message = str(exc).strip()
+    if raw_status == 402 or upstream_status == 402 or detail_code == "AI_UPSTREAM_HTTP_402":
+        return f"ai_billing_error (HTTP 402): {message}"
+    if (
+        raw_status in {401, 403}
+        or upstream_status in {401, 403}
+        or detail_code in {"AI_UPSTREAM_HTTP_401", "AI_UPSTREAM_HTTP_403"}
+    ):
+        code = (
+            raw_status
+            if raw_status in {401, 403}
+            else (upstream_status or detail_code.rsplit("_", 1)[-1])
+        )
+        return f"ai_auth_error (HTTP {code}): {message}"
+    return None
+
+
 def compile_template_ir(
     bundle: TemplateFactBundle,
     *,
@@ -497,6 +537,12 @@ def compile_template_ir(
             raw_text = ai_completion(messages)
             ir = _parse_ir(raw_text)
         except Exception as exc:  # noqa: BLE001 - any AI/parse/schema failure retries once, then falls back
+            non_retryable = _classify_non_retryable_ai_error(exc)
+            if non_retryable is not None:
+                return TemplateCompileResult(
+                    ir=build_deterministic_fallback_ir(bundle), compiler_mode="deterministic_fallback",
+                    fallback_reason=non_retryable, grounding_errors=[non_retryable], attempts=attempts,
+                )
             last_errors = [f"parse_or_schema_error: {exc}"]
             if attempt == 0:
                 continue

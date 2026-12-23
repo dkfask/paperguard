@@ -527,3 +527,229 @@ def test_request_time_guard_blocks_legacy_saved_private_config(monkeypatch):
     assert resp.status_code == 400, f"应被出站校验 400 拦下，实际 {resp.status_code}: {resp.text}"
     detail = resp.text
     assert "回环" in detail or "内网" in detail, detail
+
+
+def test_anthropic_http_402_records_402_failed_final_without_tripping_breaker(
+    tmp_path, monkeypatch
+):
+    import socket
+    import uuid
+    import httpx as _httpx
+    from fastapi import HTTPException
+    from app.db import Store
+
+    db_path = tmp_path / "ai_402.db"
+    monkeypatch.setenv("PAPERGUARD_DB_PATH", str(db_path))
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_THRESHOLD", "1")
+    store = Store()
+    user = {
+        "id": f"u-402-{uuid.uuid4().hex[:6]}",
+        "username": f"user402_{uuid.uuid4().hex[:6]}",
+        "role": "teacher",
+        "display_name": "Test Teacher",
+        "status": "active",
+        "password_hash": "x",
+        "salt": "y",
+        "created_at": "2026-12-23T00:00:00+00:00",
+    }
+    store.save_user(user)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def mock_post(url, json=None, headers=None):
+        long_suffix = "x" * 400
+        return _httpx.Response(
+            402,
+            json={
+                "error": {
+                    "message": (
+                        "insufficient balance (1008) echoed "
+                        "sk-test-secret-never-logged Bearer secret-xyz-token-123456 "
+                        f"api_key=abc123def456 {long_suffix}"
+                    )
+                }
+            },
+        )
+
+    client_mock = unittest.mock.MagicMock()
+    client_mock.__enter__.return_value.post = mock_post
+    monkeypatch.setattr(_httpx, "Client", lambda **kw: client_mock)
+
+    cfg = {
+        "base_url": "https://api.minimax.cn/anthropic",
+        "api_key": "sk-test-secret-never-logged",
+        "model": "MiniMax-M3",
+    }
+    with pytest.raises(HTTPException) as exc:
+        ai_module._metered_chat(
+            store,
+            user,
+            cfg,
+            [{"role": "user", "content": "hi"}],
+            0.0,
+            action="template_semantic_compile",
+            source="system",
+        )
+    assert exc.value.status_code == 402
+    detail_str = str(exc.value.detail)
+    assert "insufficient balance (1008)" in detail_str
+    assert "sk-test-secret-never-logged" not in detail_str
+    assert "secret-xyz-token-123456" not in detail_str
+    assert "abc123def456" not in detail_str
+    assert len(detail_str) <= ai_module._MAX_UPSTREAM_ERROR_CHARS
+    assert detail_str.endswith("...")
+
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT status, reservation_status, error_code FROM ai_requests").fetchall()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == ("failed_final", "consumed", "402")
+
+    # Breaker must NOT have opened on 402 (threshold=1).
+    allowed, _reason = ai_module.ai_breaker.allow(ai_module._breaker_key(cfg))
+    assert allowed is True
+
+
+def test_upstream_http_401_does_not_return_raw_401_and_records_specific_code(
+    tmp_path, monkeypatch
+):
+    import socket
+    import uuid
+    import httpx as _httpx
+    from fastapi import HTTPException
+    from app.db import Store
+
+    db_path = tmp_path / "ai_401.db"
+    monkeypatch.setenv("PAPERGUARD_DB_PATH", str(db_path))
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_THRESHOLD", "1")
+    store = Store()
+    user = {
+        "id": f"u-401-{uuid.uuid4().hex[:6]}",
+        "username": f"user401_{uuid.uuid4().hex[:6]}",
+        "role": "teacher",
+        "display_name": "Test Teacher",
+        "status": "active",
+        "password_hash": "x",
+        "salt": "y",
+        "created_at": "2026-12-23T00:00:00+00:00",
+    }
+    store.save_user(user)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def mock_post(url, json=None, headers=None):
+        return _httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": (
+                        "invalid api key sk-bad-secret-never-logged "
+                        "Authorization: Bearer top-secret-bearer " + ("y" * 350)
+                    )
+                }
+            },
+        )
+
+    client_mock = unittest.mock.MagicMock()
+    client_mock.__enter__.return_value.post = mock_post
+    monkeypatch.setattr(_httpx, "Client", lambda **kw: client_mock)
+
+    cfg = {
+        "base_url": "https://api.example.com/v1",
+        "api_key": "sk-bad-secret-never-logged",
+        "model": "m",
+    }
+    with pytest.raises(HTTPException) as exc:
+        ai_module._metered_chat(
+            store,
+            user,
+            cfg,
+            [{"role": "user", "content": "hi"}],
+            0.0,
+            action="template_semantic_compile",
+            source="system",
+        )
+    assert exc.value.status_code == 502
+    assert exc.value.detail["code"] == "AI_UPSTREAM_HTTP_401"
+    assert exc.value.detail["upstream_status"] == 401
+    msg = exc.value.detail["message"]
+    assert "sk-bad-secret-never-logged" not in msg
+    assert "top-secret-bearer" not in msg
+    assert len(msg) <= ai_module._MAX_UPSTREAM_ERROR_CHARS
+    assert msg.endswith("...")
+
+    import sqlite3
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT status, reservation_status, error_code FROM ai_requests").fetchall()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == ("failed_final", "consumed", "AI_UPSTREAM_HTTP_401")
+
+    allowed, _reason = ai_module.ai_breaker.allow(ai_module._breaker_key(cfg))
+    assert allowed is True
+
+
+@pytest.mark.parametrize("upstream_status", [402, 401])
+def test_half_open_breaker_releases_probe_on_non_retryable_error(monkeypatch, upstream_status):
+    from fastapi import HTTPException
+
+    ai_module.ai_breaker.reset_all()
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_THRESHOLD", "1")
+    monkeypatch.setenv("PAPERGUARD_AI_BREAKER_RESET_SEC", "10")
+
+    cfg = {
+        "base_url": f"https://api.example.com/probe-{upstream_status}/v1",
+        "api_key": f"sk-probe-key-{upstream_status}",
+        "model": "probe-model",
+    }
+    key = ai_module._breaker_key(cfg)
+
+    now = [100.0]
+    monkeypatch.setattr(ai_module.ai_breaker.time, "monotonic", lambda: now[0])
+
+    # Trip breaker with a transient 502.
+    monkeypatch.setattr(
+        ai_module,
+        "_dispatch_completion",
+        lambda *_a, **_kw: (_ for _ in ()).throw(HTTPException(status_code=502, detail="boom")),
+    )
+    with pytest.raises(HTTPException) as exc1:
+        ai_module._chat_completion(cfg, [{"role": "user", "content": "hi"}], 0.0)
+    assert exc1.value.status_code == 502
+    assert ai_module.ai_breaker.state(key)["open"] is True
+
+    # Advance past cooldown so the next request enters half-open (probing=True).
+    now[0] = 115.0
+
+    err = (
+        HTTPException(status_code=402, detail="insufficient balance")
+        if upstream_status == 402
+        else HTTPException(
+            status_code=502,
+            detail={
+                "code": "AI_UPSTREAM_HTTP_401",
+                "upstream_status": 401,
+                "message": "invalid api key",
+            },
+        )
+    )
+    monkeypatch.setattr(
+        ai_module,
+        "_dispatch_completion",
+        lambda *_a, **_kw: (_ for _ in ()).throw(err),
+    )
+    with pytest.raises(HTTPException) as exc2:
+        ai_module._chat_completion(cfg, [{"role": "user", "content": "hi"}], 0.0)
+    assert exc2.value.status_code == err.status_code
+    assert ai_module.ai_breaker.state(key)["probing"] is False
+    assert ai_module.ai_breaker.state(key)["open"] is False
+
+    # Following request after recharge/key fix must succeed immediately (not 503).
+    monkeypatch.setattr(ai_module, "_dispatch_completion", lambda *_a, **_kw: "recovered")
+    assert ai_module._chat_completion(cfg, [{"role": "user", "content": "hi"}], 0.0) == "recovered"
+    ai_module.ai_breaker.reset_all()
