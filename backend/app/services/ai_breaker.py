@@ -122,6 +122,20 @@ def record_success(key: str) -> None:
         breaker.probing = False
 
 
+def release_probe(key: str) -> None:
+    """释放半开探针占位，避免不可重试 4xx（如 401/402/403）让熔断卡死在 probing=True。
+
+    上游已明确返回 HTTP 4xx 说明服务可达，重置探针标记与打开态，
+    以便充值/换密后的后续请求能够立即执行，不再永久返回 503。
+    """
+    breaker = _get(key)
+    with breaker._lock:
+        if breaker.probing:
+            breaker.probing = False
+            breaker.opened_at = 0.0
+            breaker.failures = 0
+
+
 def record_failure(key: str) -> None:
     breaker = _get(key)
     threshold = _env_int("PAPERGUARD_AI_BREAKER_THRESHOLD", _DEFAULT_THRESHOLD)

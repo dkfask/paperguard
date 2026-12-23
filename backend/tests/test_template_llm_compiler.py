@@ -467,3 +467,23 @@ def test_compile_template_ir_fails_fast_on_upstream_401_structured_error(tmp_pat
     assert result.compiler_mode == "deterministic_fallback"
     assert "ai_auth_error (HTTP 401)" in result.fallback_reason
     assert "invalid api key" in result.fallback_reason
+
+
+def test_compile_template_ir_retries_generic_runtime_error_mentioning_402(tmp_path):
+    path = _build_template_docx(tmp_path)
+    bundle = build_template_fact_bundle(path.read_bytes())
+    calls: list[int] = []
+
+    def ai(_messages):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("row 402 parse error")
+        raise RuntimeError("insufficient balance in local table")
+
+    result = compile_template_ir(bundle, ai_completion=ai)
+
+    assert len(calls) == 2
+    assert result.attempts == 2
+    assert result.compiler_mode == "deterministic_fallback"
+    assert result.fallback_reason.startswith("parse_or_schema_error:")
+    assert "ai_billing_error" not in result.fallback_reason

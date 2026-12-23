@@ -1046,3 +1046,139 @@ def test_import_job_writing_profile_confirm_publish_roundtrip_preserves_sandbox_
             },
         )
         assert rejected.status_code == 409, rejected.text
+
+
+def test_compact_sandbox_summary_handles_final_scenarios_without_repair_status():
+    raw = {
+        "final_scenarios": [
+            {
+                "scenario": "normal",
+                "status": "pass",
+                "passed_count": 10,
+                "failed_count": 0,
+                "extra_secret": "drop-me",
+            }
+        ]
+    }
+    compacted = tij.compact_sandbox_summary(raw)
+    assert compacted is not None
+    assert compacted["repair_status"] == "unrepaired"
+    assert compacted["scenarios"] == [
+        {
+            "scenario": "normal",
+            "status": "pass",
+            "passed_count": 10,
+            "failed_count": 0,
+            "layout_verification": "skipped_no_runner",
+        }
+    ]
+    assert "extra_secret" not in json.dumps(compacted)
+
+
+@pytest.mark.parametrize("persisted_mode", ["dict", "explicit_none", "absent"])
+def test_writing_profile_and_confirm_enforce_server_owned_sandbox_summary(
+    tmp_path: Path, monkeypatch, persisted_mode: str
+):
+    from app.services.source_template_profile import digest
+
+    store = _env_store(tmp_path, monkeypatch)
+    admin = _make_user(f"admin-so-{persisted_mode}", "admin")
+    store.save_user({
+        **admin,
+        "password_hash": "x", "salt": "y", "created_at": "2026-12-23T00:00:00+00:00",
+    })
+    client = TestClient(app)
+
+    with _client_for(store, admin):
+        fixture_bytes = (
+            Path(__file__).resolve().parent / "fixtures" / "templates" / "admissible.docx"
+        ).read_bytes()
+        enq = client.post(
+            "/api/templates/import-jobs",
+            files={
+                "file": (
+                    "admissible.docx",
+                    fixture_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            data={"run_sandbox": "true", "enable_visual_assist": "false"},
+        )
+        assert enq.status_code == 202, enq.text
+        job_id = enq.json()["job_id"]
+        worker_result = run_once(store)
+        assert job_id in worker_result["template_imports"]["succeeded"]
+
+        parse_result = client.get(f"/api/templates/import-jobs/{job_id}").json()["parse_result"]
+        cid = parse_result["candidate_id"]
+        rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, cid)
+        assert rec is not None
+        persisted_ext = rec["candidate"]["definition"]["extensions"]
+        if persisted_mode == "dict":
+            expected_present = True
+            expected_summary = copy.deepcopy(persisted_ext["sandbox_summary"])
+        elif persisted_mode == "explicit_none":
+            expected_present = True
+            expected_summary = None
+            persisted_ext["sandbox_summary"] = None
+            store.save_workflow_record(
+                tij.TEMPLATE_CANDIDATE_KIND,
+                rec,
+                expected_revision=int(rec.get("revision", 0)),
+            )
+        else:
+            expected_present = False
+            expected_summary = None
+            persisted_ext.pop("sandbox_summary", None)
+            store.save_workflow_record(
+                tij.TEMPLATE_CANDIDATE_KIND,
+                rec,
+                expected_revision=int(rec.get("revision", 0)),
+            )
+
+        spec_sha = (persisted_ext.get("writing_specification") or {}).get("specification_sha256") or ""
+
+        # Client sends forged sandbox_summary into /parse/writing-profile (preview_only=False).
+        forged = copy.deepcopy(parse_result)
+        forged["definition"]["extensions"]["sandbox_summary"] = {
+            "repair_status": "forged_by_client",
+            "scenarios": [{"scenario": "fake", "status": "pass", "passed_count": 999}],
+        }
+        prepared = client.post(
+            "/api/templates/parse/writing-profile",
+            json={
+                "candidate": forged,
+                "confirmation": {
+                    "expected_specification_sha256": spec_sha,
+                    "accept_recommended": True,
+                    "accept_new_object_defaults": True,
+                    "remove_template_instructions": True,
+                },
+                "preview_only": False,
+            },
+        )
+        assert prepared.status_code == 200, prepared.text
+        prep_ext = prepared.json()["candidate"]["definition"]["extensions"]
+        assert ("sandbox_summary" in prep_ext) is expected_present
+        if expected_present:
+            assert prep_ext["sandbox_summary"] == expected_summary
+
+        # Client omits sandbox_summary completely when confirming.
+        confirm_payload = copy.deepcopy(prepared.json()["candidate"])
+        confirm_payload["definition"]["extensions"].pop("sandbox_summary", None)
+        confirm = client.post("/api/templates/parse/confirm", json=confirm_payload)
+        assert confirm.status_code == 200, confirm.text
+        conf_ext = confirm.json()["definition"]["extensions"]
+        assert ("sandbox_summary" in conf_ext) is expected_present
+        if expected_present:
+            assert conf_ext["sandbox_summary"] == expected_summary
+
+        updated_rec = store.get_workflow_record(tij.TEMPLATE_CANDIDATE_KIND, cid)
+        assert updated_rec is not None
+        assert (
+            updated_rec["prepared_trial_evidence"]["candidate_definition_sha256"]
+            == digest(confirm.json()["definition"])
+        )
+
+        publish = client.post("/api/templates/parse/publish", json={"candidate_id": cid})
+        assert publish.status_code == 200, publish.text

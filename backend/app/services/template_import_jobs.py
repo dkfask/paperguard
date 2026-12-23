@@ -382,8 +382,13 @@ def compact_sandbox_summary(sandbox_report: dict[str, Any] | None) -> dict[str, 
 
     Idempotent: accepts either a full sandbox report (``final_scenarios``) or
     an already-compacted summary (``scenarios``) without mutating the input.
+    Compacts any dict carrying ``final_scenarios`` even when ``repair_status``
+    is absent.
     """
-    if not isinstance(sandbox_report, dict) or not sandbox_report.get("repair_status"):
+    if not isinstance(sandbox_report, dict):
+        return None
+    has_final_scenarios = "final_scenarios" in sandbox_report
+    if not sandbox_report.get("repair_status") and not has_final_scenarios:
         return None
     if isinstance(sandbox_report.get("final_scenarios"), list):
         raw_scenarios = sandbox_report["final_scenarios"]

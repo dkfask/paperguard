@@ -530,7 +530,7 @@ async def strip_template_comments(file: UploadFile = File(...),
         source = prepare_docx(data, filename, tmp_dir).path
         validate_docx_bytes(source.read_bytes())
         counters = strip_comments_from_docx(source, output)
-        stem = Path(filename).stem
+        stem = Path(filename).stem[:80]
         download_name = f"{stem}-no-comments.docx"
         # Starlette encodes response headers as latin-1. Keep a safe ASCII
         # fallback and preserve the original Unicode name via RFC 5987.
@@ -764,6 +764,39 @@ class CandidateWritingProfileRequest(BaseModel):
     preview_only: bool = True
 
 
+def _restore_server_owned_sandbox_summary(
+    bound: TemplateParseCandidate,
+    record: dict,
+) -> TemplateParseCandidate:
+    """Keep ``definition.extensions['sandbox_summary']`` strictly server-owned.
+
+    Distinguishes three persisted states so definition digests never drift:
+    - key present with dict value -> compact (if raw ``final_scenarios``) or deepcopy
+    - key present with explicit ``None`` / scalar -> preserve exact value
+    - key absent -> strip any client-supplied ``sandbox_summary`` key
+    """
+    persisted_ext = ((record.get("candidate") or {}).get("definition") or {}).get("extensions") or {}
+    if "sandbox_summary" in persisted_ext:
+        raw_persisted = persisted_ext["sandbox_summary"]
+        if isinstance(raw_persisted, dict) and "final_scenarios" in raw_persisted:
+            from app.services.template_import_jobs import compact_sandbox_summary
+            compacted = compact_sandbox_summary(raw_persisted)
+            summary = compacted if compacted is not None else copy.deepcopy(raw_persisted)
+        else:
+            summary = copy.deepcopy(raw_persisted)
+        return bound.model_copy(update={
+            "definition": bound.definition.model_copy(update={
+                "extensions": {**bound.definition.extensions, "sandbox_summary": summary},
+            }),
+        })
+    if "sandbox_summary" in bound.definition.extensions:
+        extensions = {k: v for k, v in bound.definition.extensions.items() if k != "sandbox_summary"}
+        return bound.model_copy(update={
+            "definition": bound.definition.model_copy(update={"extensions": extensions}),
+        })
+    return bound
+
+
 @router.post("/parse/writing-profile", dependencies=[Depends(require_general_document_platform)])
 def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
                                       manager: dict = Depends(require_template_job_actor), store: Store = Depends(get_store)) -> dict:
@@ -773,6 +806,7 @@ def prepare_candidate_writing_profile(payload: CandidateWritingProfileRequest,
         raise HTTPException(status_code=404,detail="模板候选不存在或无权访问") from exc
     if bound.status == "confirmed":
         raise HTTPException(status_code=409, detail="已确认的模板候选不可再修改，请重新导入新版本")
+    bound = _restore_server_owned_sandbox_summary(bound, record)
     path = resolve_template_source(bound.source_asset.storage_key) if bound.source_asset else None
     if path is None or hashlib.sha256(path.read_bytes()).hexdigest() != bound.source_asset.checksum:
         raise HTTPException(status_code=409,detail="候选母版摘要变化，请重新导入")
@@ -1056,27 +1090,7 @@ def confirm_docx_template_candidate(candidate: TemplateParseCandidate,
         # comparing against the trialled definition so omitted or tampered
         # client payloads can neither erase scenarios nor forge summaries,
         # without weakening any confirmation or admission gate.
-        persisted_ext = ((record.get("candidate") or {}).get("definition") or {}).get("extensions") or {}
-        if "sandbox_summary" in persisted_ext and persisted_ext.get("sandbox_summary") is not None:
-            raw_persisted_summary = persisted_ext["sandbox_summary"]
-            summary = None
-            if isinstance(raw_persisted_summary, dict):
-                if "final_scenarios" in raw_persisted_summary:
-                    from app.services.template_import_jobs import compact_sandbox_summary
-                    summary = compact_sandbox_summary(raw_persisted_summary)
-                if summary is None:
-                    summary = copy.deepcopy(raw_persisted_summary)
-            if summary is not None:
-                bound = bound.model_copy(update={
-                    "definition": bound.definition.model_copy(update={
-                        "extensions": {**bound.definition.extensions, "sandbox_summary": summary},
-                    }),
-                })
-        elif "sandbox_summary" in bound.definition.extensions:
-            extensions = {k: v for k, v in bound.definition.extensions.items() if k != "sandbox_summary"}
-            bound = bound.model_copy(update={
-                "definition": bound.definition.model_copy(update={"extensions": extensions}),
-            })
+        bound = _restore_server_owned_sandbox_summary(bound, record)
         # JavaScript serializes integral floats as integers. Restore the
         # server-owned, trialled definition when the submitted values are
         # equal, so that this harmless JSON round trip does not invalidate its

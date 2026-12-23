@@ -1815,6 +1815,26 @@ def test_strip_template_comments_supports_chinese_filename_rfc5987():
     assert f"filename*=UTF-8''{quote('毕业设计报告模板-no-comments.docx', safe='')}" in disposition
 
 
+def test_strip_template_comments_bounds_very_long_chinese_filename():
+    from urllib.parse import unquote
+
+    fixture = FIXTURES / "templates" / "gb7713-official.docx"
+    long_stem = "毕业设计报告模板" * 20
+    with fixture.open("rb") as f:
+        resp = client.post(
+            "/api/templates/strip-comments",
+            files={"file": (f"{long_stem}.docx", f, "application/octet-stream")},
+        )
+    assert resp.status_code == 200, resp.text
+    disposition = resp.headers["content-disposition"]
+    disposition.encode("latin-1")
+    assert 'filename="template-no-comments.docx"' in disposition
+    marker = "filename*=UTF-8''"
+    assert marker in disposition
+    decoded = unquote(disposition.split(marker, 1)[1].split(";", 1)[0])
+    assert decoded == f"{long_stem[:80]}-no-comments.docx"
+
+
 def test_import_detects_styles():
     """上传 docx 应识别出标题/正文的字体字号等样式。
 
