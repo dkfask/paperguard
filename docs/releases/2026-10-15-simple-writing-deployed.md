@@ -1,5 +1,7 @@
 # 2026-10-15 模板写作简单闭环生产发布
 
+> **历史发布快照（2026-10-15）**：本文记录 `2026-10-15` 受控生产发布快照；经核对 `gh pr view 40` 与 Git 历史，关联的 [PR #40](https://github.com/dkfask/paperguard/pull/40) 当前状态为 **`CLOSED`（draft，`mergedAt: null`）**，发布提交 `4b79f96` 非 `origin/main` 祖先。当前主线状态请以 `origin/main` 及 [README.md](../../README.md) 为准。
+
 生产站点 <https://paper.thunderuni.com> 已部署本次发布，服务器制品摘要、运行版本及公网只读检查通过。最终运行核验时间为 2026-10-15 18:58:18（Asia/Shanghai）。
 
 ## 发布身份与范围
@@ -10,7 +12,7 @@
 | 发布标记 | `4b79f96-simple-writing-b20261015T104714Z` |
 | 主线基准 | `37a87af0ec5f299917c1a4de2f4cfe666767119d` |
 | 发布分支 | `codex/simple-writing-release-20261015` |
-| 代码审查 | [PR #40](https://github.com/dkfask/paperguard/pull/40)，草稿，尚未合入 main |
+| 代码审查 | [PR #40](https://github.com/dkfask/paperguard/pull/40)（快照时为草稿未合入；现核实状态为 `CLOSED` / draft、`mergedAt: null`） |
 | 上一版本 | `98b51d7-role-workflows-b20261012T085040Z` |
 
 发布包含最新主线、模板写作简单闭环和本地字体制品。检查会先保存正文，再展示规范与模板缺项；空章节、只有标题的章节不算完成；模板必填章节不能通过删除或降级绕过。学生预览及同步、异步导出执行必填门禁，教师和管理员保留草稿导出权限。

@@ -33,7 +33,7 @@
 - **backend/app/db.py** — SQLite 存储(可用 `PAPERGUARD_DB_PATH` 覆盖)
 - **frontend/** — Vue 3 + Vite:模板编辑页、写作页、上传检查页
 - **工作流闭环** — 批次/阶段/成员导入、阶段配置版本、任务、提交快照、教师审核、过程材料、消息、报表和归档包
-- **小程序 MP0** — uni-app 微信小程序骨架、微信登录/校内账号绑定、任务/消息/账号安全 Tab；长篇写作继续使用桌面端
+- **小程序（MP0–MP3，真机 UAT 仍 BLOCKED）** — uni-app 微信小程序（微信登录/校内账号绑定、任务/提交详情/审阅/消息/账号安全 Tab）；`miniprogram/package.json` 的 `test:flow` 覆盖 MP1–MP3 流程、隐私与预检逻辑，真机门禁 `UAT-MP-DEVICE` 仍为 BLOCKED，长篇写作继续使用桌面端
 
 ## 快速开始(本地开发)
 
@@ -46,7 +46,7 @@ pip install -r requirements.txt          # 仅运行服务
 pip install -r requirements-dev.txt      # 需要跑测试时用这个(含 pytest/Pillow)
 uvicorn app.main:app --reload          # http://localhost:8000
 
-# 前端 (Node 18+)
+# 前端 (Node 24，与 frontend/Dockerfile 及 CI 一致)
 cd frontend
 npm install
 npm run dev                            # http://localhost:5173 (自动代理 /api)
@@ -172,7 +172,7 @@ python3 ops/freeze-build-identity.py --repo /absolute/path/to/paperguard \
 PAPERGUARD_REQUIRE_BUILD_IDENTITY=1 docker compose build
 ```
 
-生成的 `backend/app/_build_info.json` 不提交 Git，必须随相同后端源码一起打包。
+生成的 `backend/app/_build_info.json` 为构建期生成文件，不提交 Git（已在 `.gitignore:2` 忽略，避免路径检查误报为仓库缺失文件），必须随相同后端源码一起打包。
 冻结器逐文件比对所指定提交的应用源码，并核验 `--repo/backend` 中的 Dockerfile、
 requirements.txt、.dockerignore 及可选的 Dockerfile.dockerignore；修改、缺失或额外源码、
 未提交的上述构建输入均拒绝生成身份。`--app-dir` 只指定封装的应用源码，不改变 Docker
@@ -244,7 +244,7 @@ docker compose up -d --build
   | `PAPERGUARD_WORKER_INTERVAL_SECONDS` | compose 默认 `30` | worker 轮询间隔秒数（`docker-compose.yml`） |
   | `PAPERGUARD_REQUIRE_BUILD_IDENTITY` | compose 默认 `0` | 镜像构建期是否强制要求已冻结的 `_build_info.json`（发布构建应设为 `1`） |
 
-- 部署脚本与示例配置提示：`deploy.sh` 头部注释提到的 `--rebuild` 参数目前脚本未解析（实际仅判断 `${1:-}` 是否为 `--no-pull`，否则仍先执行 `git pull --ff-only`，且构建命令为 `docker compose up -d --build`，不包含 `--no-cache`）；仓库根目录 `.env.example` 仅含部分示例变量（AI 默认模型、小程序凭据、Resend 邮件），完整键名以本节与 `docker-compose.yml` 为准。
+- 部署脚本与示例配置提示：`deploy.sh` 头部注释提到的 `--rebuild` 参数目前脚本未解析（实际仅判断 `${1:-}` 是否为 `--no-pull`，否则仍先执行 `git pull --ff-only`，且构建命令为 `docker compose up -d --build`，不包含 `--no-cache`）；脚本当前仍探测静态 `/api/health`（未改脚本），正式/staging 就绪与版本核验请以 `/api/health/ready` 与 `/api/version` 为准（见 `docker-compose.staging.yml` 与 `.github/workflows/release-preflight.yml`）。仓库根目录 `.env.example` 仅含部分示例变量（AI 默认模型、小程序凭据、Resend 邮件），完整键名以本节与 `docker-compose.yml` 为准。
 - 小程序服务端还需在受控 secrets 中设置 `PAPERGUARD_WECHAT_APP_ID`、`PAPERGUARD_WECHAT_APP_SECRET` 和独立的 `PAPERGUARD_MP_BINDING_SECRET`; 未配置时 MP 登录保持关闭并返回明确错误码
 - 订阅消息模板映射通过环境变量 `PAPERGUARD_WECHAT_SUBSCRIBE_TEMPLATES` 下发 JSON（事件类型 → 模板 ID），源码与 compose 不写入可用凭据或模板字面量；未配置时只走站内消息
 - 微信真机 / 合法域名 UAT 前置：在 `miniprogram/` 执行 `npm run check:wechat-uat`。该门禁只打印阻塞项（合法域名、AppID、服务端凭据是否已从环境注入、订阅模板、真机点击），**不能替代开发者工具/真机验收**。`localhost`、裸 IP、`example.com` / `example.edu` 等占位域名一律失败关闭；构建微信小程序时 `VITE_API_BASE_URL` 必须是备案 HTTPS 域名。凭据只从受控环境读取，源码与报告不写入可用字面量。
@@ -265,9 +265,12 @@ docker compose up -d --build
 ### 升级
 
 ```bash
+# 仅适用于本地调试
 git pull
 docker compose up -d --build
 ```
+
+正式环境升级须按上文「后端构建身份与发布闭环」检出目标完整 SHA、执行 `ops/freeze-build-identity.py` 冻结 `backend/app/_build_info.json`，并设置 `PAPERGUARD_REQUIRE_BUILD_IDENTITY=1` 构建镜像（避免 `/api/version` 返回 503 `missing`）。
 
 ### 备份数据
 

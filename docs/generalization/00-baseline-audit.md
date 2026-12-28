@@ -269,7 +269,7 @@ README 当前仍写着 `552 passed`，与本次实际 `554 passed` 不一致，�
 - **历史真值**：老项目的 `template_snapshot`、`template_source_snapshot`、`requirement_snapshot`、waiver、dispute、acknowledgement 和 check run 必须原样保留。迁移不能按当前可变模板重新计算历史导出。
 - **版本映射**：现有 `PaperTemplate.version` 和 `RequirementSet.version/status` 信息不足以自动证明发布不可变，需要生成兼容的 version records 和 content hash，并保留原始 JSON。
 - **旧数据形态**：部分历史项目可能缺少 owner、revision 或新加字段；迁移必须支持幂等 backfill、双读兼容和明确默认值，不能把缺字段当成空业务数据。
-- **文件资产**：`backend/data/templates`、`backend/data/policy-documents`、上传目录和 Docker volume 中的文件要按 checksum、相对安全路径和引用关系核对，防止迁移造成孤儿文件或错误归属。
+- **文件资产**：`backend/data/templates`、`backend/data/policy-documents`（均为运行期 `PAPERGUARD_DATA_DIR` / `data_dir()` 下的目录示例，`backend/data/` 已在 `.gitignore` 中忽略，不入库）、上传目录和 Docker volume 中的文件要按 checksum、相对安全路径和引用关系核对，防止迁移造成孤儿文件或错误归属。
 - **数据库机制**：当前 schema 同时包含 JSON blob、ad hoc `ALTER TABLE`、`schema_migrations`、workflow/jobs/outbox 表；SQLite 锁和长事务会增加在线迁移风险。
 - **行为回归**：DOCX 输出不能只比较 JSON；需保留模板布局、页眉页脚、样式、分节、目录和页码的 golden/结构化回归证据，并做备份恢复演练。
 - **回滚**：任何正式 schema 迁移前必须做数据库与文件备份、恢复演练和版本化迁移脚本；Phase 0 不执行迁移。

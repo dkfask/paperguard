@@ -1,5 +1,7 @@
 # Phase 12: Production Release Preparation
 
+> **历史阶段记录（核验于 `origin/main` @ `e28ab2e`）**：本文记录 Phase 12/13 当时的生产发布准备快照。后续 `origin/main` 的 `docker-compose.yml` 已新增 `PAPERGUARD_JAVA_PATH`、`PAPERGUARD_OFFICE_JAR`（服务端排版组件配置），`.github/workflows/release-preflight.yml` 已接入 `GET /api/version` 构建身份核验门禁。最新环境变量与发布闭环请以 [README.md](../../README.md) 与当前 Compose/工作流文件为准。
+
 ## Scope
 
 Phase 12 prepares a production release without deploying it. The release
