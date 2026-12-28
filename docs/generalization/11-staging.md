@@ -1,5 +1,7 @@
 # Phase 11: Staging
 
+> **历史阶段记录（核验于 `origin/main` @ `e28ab2e`）**：本文记录 Phase 11 当时的 staging 拓扑与验证快照。后续 `origin/main` 的 `docker-compose.staging.yml` 已新增 `PAPERGUARD_JAVA_PATH`、`PAPERGUARD_OFFICE_JAR`（服务端排版组件配置）；发布预检工作流 `.github/workflows/release-preflight.yml` 也已新增 `GET /api/version` 构建身份核验门禁。最新环境变量与发布口径请以 [README.md](../../README.md) 与当前 Compose/工作流文件为准。
+
 ## Scope
 
 Phase 11 provides a disposable staging topology for the DOCX-first generic

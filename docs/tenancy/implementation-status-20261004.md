@@ -1,6 +1,11 @@
 # SaaS 运行时基础实施状态（2026-10-04）
 
-> 绑定：PR #34，分支 `fix/ui-review-findings-20260929`。本文是实现状态与未决项，不是上线批准。
+> 历史切片绑定：PR #34，分支 `fix/ui-review-findings-20260929`，**已于 2026-10-07 合入 `main`（合并提交 `00ee4c9`）**。本文保留 2026-10-04 / 2026-10-05 当时的实现状态与未决项快照，不是最新现状或上线批准；后续演进请以 `origin/main` 当前代码与 [README.md](../../README.md) 为准。
+
+## 后续关键演进补注（合入后）
+
+- **PR #34 合入（`00ee4c9`，2026-10-07）**：上述租户隔离设计链、门禁与受限 SaaS/AI 幂等运行时基础切片已合入 `main`；全资源强制 `tenant_id`/RLS、文件/异步全量隔离、真实账务及生产迁移仍未完成，不等于完整多租户 SaaS 已上线。
+- **PR #53（`55eb9d0`，2026-11-13）**：收紧 `POST /api/organizations` 创建权限——依赖由 `require_manager` 改为 `require_admin`（`backend/app/api/organizations.py:63-66`），仅活跃系统管理员可创建组织节点，避免普通教师沿用模板管理权限修改组织树；`PUT` / `DELETE /api/organizations/{unit_id}` 维持原有 `require_manager` 与可见性校验。对应回归测试见 `backend/tests/test_organization_create_authorization.py`。
 
 ## 已落地（本提交范围）
 

@@ -33,7 +33,7 @@
 - **backend/app/db.py** — SQLite 存储(可用 `PAPERGUARD_DB_PATH` 覆盖)
 - **frontend/** — Vue 3 + Vite:模板编辑页、写作页、上传检查页
 - **工作流闭环** — 批次/阶段/成员导入、阶段配置版本、任务、提交快照、教师审核、过程材料、消息、报表和归档包
-- **小程序 MP0** — uni-app 微信小程序骨架、微信登录/校内账号绑定、任务/消息/账号安全 Tab；长篇写作继续使用桌面端
+- **小程序（MP0–MP3，真机 UAT 仍 BLOCKED）** — uni-app 微信小程序（微信登录/校内账号绑定、任务/提交详情/审阅/消息/账号安全 Tab）；`miniprogram/package.json` 的 `test:flow` 覆盖 MP1–MP3 流程、隐私与预检逻辑，真机门禁 `UAT-MP-DEVICE` 仍为 BLOCKED，长篇写作继续使用桌面端
 
 ## 快速开始(本地开发)
 
@@ -46,7 +46,7 @@ pip install -r requirements.txt          # 仅运行服务
 pip install -r requirements-dev.txt      # 需要跑测试时用这个(含 pytest/Pillow)
 uvicorn app.main:app --reload          # http://localhost:8000
 
-# 前端 (Node 18+)
+# 前端 (Node 24，与 frontend/Dockerfile 及 CI 一致)
 cd frontend
 npm install
 npm run dev                            # http://localhost:5173 (自动代理 /api)
@@ -172,7 +172,7 @@ python3 ops/freeze-build-identity.py --repo /absolute/path/to/paperguard \
 PAPERGUARD_REQUIRE_BUILD_IDENTITY=1 docker compose build
 ```
 
-生成的 `backend/app/_build_info.json` 不提交 Git，必须随相同后端源码一起打包。
+生成的 `backend/app/_build_info.json` 为构建期生成文件，不提交 Git（已在 `.gitignore:2` 忽略，避免路径检查误报为仓库缺失文件），必须随相同后端源码一起打包。
 冻结器逐文件比对所指定提交的应用源码，并核验 `--repo/backend` 中的 Dockerfile、
 requirements.txt、.dockerignore 及可选的 Dockerfile.dockerignore；修改、缺失或额外源码、
 未提交的上述构建输入均拒绝生成身份。`--app-dir` 只指定封装的应用源码，不改变 Docker
@@ -227,7 +227,24 @@ docker compose up -d --build
 - 服务端 Word 排版可通过应用和 worker 的 `PAPERGUARD_SERVER_LAYOUT=1` 启用。两者须使用相同的 LibreOffice、Java、校验通过的 UNO 依赖和模板所需字体；容器需显式传入变量并挂载获准使用的字体。目录及分页证据以服务器排版为准，其他 Word/WPS 环境可能重新分页。含尚不支持的封面分页规则的模板会被拒绝交付。
 - 启动时默认保留上传图片，不自动清理无引用文件。经核对和备份后，如需启用启动清理，可由受控环境显式设置 `PAPERGUARD_STARTUP_IMAGE_CLEANUP=true`；仅清理扫描判定为无引用且超过 24 小时的文件。
 - `worker` 容器负责站内通知 outbox 消费和截止提醒调度，与后端共享数据库卷；可用 `PAPERGUARD_WORKER_INTERVAL_SECONDS` 调整周期
-- 首次部署前必须设置强密码环境变量 `PAPERGUARD_ADMIN_PASSWORD`(至少 12 位, 含字母和数字), 不再提供固定默认密码
+- 关键环境变量（对照当前 `docker-compose.yml` 与后端源码；未列出默认值表示无硬编码默认或按代码回退）：
+
+  | 变量名 | 默认 / 行为 | 用途与来源 |
+  | --- | --- | --- |
+  | `PAPERGUARD_ADMIN_PASSWORD` | 必填，无默认 | 首次部署管理员 bootstrap 密码，长度至少 12 位（`backend/app/auth.py`；`docker-compose.yml` 强制校验） |
+  | `PAPERGUARD_SECRET_KEY` | 无默认（缺失则 fail-closed） | 部署主密钥（推荐 ≥32 字节随机值，独立于 DB 备份保管），用于供应商凭据 AES-GCM 静态加解密及密码恢复验证码 HMAC（`backend/app/services/secret_store.py`） |
+  | `PAPERGUARD_CORS_ORIGINS` | 后端默认 `http://localhost:5173`；compose 默认 `http://localhost:8080` | 逗号分隔的允许跨域来源（`backend/app/main.py`、`docker-compose.yml`） |
+  | `PAPERGUARD_DATA_DIR` | 默认 `backend/data`；compose 设为 `/app/data` | 运行时数据根目录（上传图片、归档等；`backend/app/db.py`） |
+  | `PAPERGUARD_DB_PATH` | 默认 `data_dir()/paperguard.db`；compose 设为 `/app/data/paperguard.db` | SQLite 数据库路径；设定时其父目录优先级高于 `PAPERGUARD_DATA_DIR`（`backend/app/db.py`） |
+  | `PAPERGUARD_SQLITE_JOURNAL_MODE` | 留空不强制切换 | SQLite 日志模式，仅支持 `delete` 或 `wal`（设为 `wal` 时连接启用 `PRAGMA synchronous = NORMAL`；非法值启动报错，`backend/app/db.py`） |
+  | `PAPERGUARD_JAVA_PATH` | compose 设为 `/usr/bin/java`；未设时回退 `PATH` 中的 `java` | 服务端排版使用的 Java 运行时路径（`backend/app/services/office_layout.py`） |
+  | `PAPERGUARD_OFFICE_JAR` | compose 设为 `/app/office/libreoffice.jar` | 已校验摘要的排版 JAR 路径；显式配置后若文件缺失、摘要不符或缺少 Java 则拒绝降级执行（`backend/app/services/office_layout.py`） |
+  | `PAPERGUARD_SOFFICE_PATH` | 未设时依次查找 `PATH` 中的 `soffice`、`libreoffice` | LibreOffice 可执行文件路径，用于旧版 `.doc` 转换与服务端排版（`backend/app/services/legacy_word.py`、`backend/app/services/office_layout.py`） |
+  | `PAPERGUARD_OFFICE_FONTCONFIG` | 留空 | 可选字体配置文件路径；配置后若文件不存在则拒绝执行排版（`backend/app/services/office_layout.py`） |
+  | `PAPERGUARD_WORKER_INTERVAL_SECONDS` | compose 默认 `30` | worker 轮询间隔秒数（`docker-compose.yml`） |
+  | `PAPERGUARD_REQUIRE_BUILD_IDENTITY` | compose 默认 `0` | 镜像构建期是否强制要求已冻结的 `_build_info.json`（发布构建应设为 `1`） |
+
+- 部署脚本与示例配置提示：`deploy.sh` 头部注释提到的 `--rebuild` 参数目前脚本未解析（实际仅判断 `${1:-}` 是否为 `--no-pull`，否则仍先执行 `git pull --ff-only`，且构建命令为 `docker compose up -d --build`，不包含 `--no-cache`）；脚本当前仍探测静态 `/api/health`（未改脚本），正式/staging 就绪与版本核验请以 `/api/health/ready` 与 `/api/version` 为准（见 `docker-compose.staging.yml` 与 `.github/workflows/release-preflight.yml`）。仓库根目录 `.env.example` 仅含部分示例变量（AI 默认模型、小程序凭据、Resend 邮件），完整键名以本节与 `docker-compose.yml` 为准。
 - 小程序服务端还需在受控 secrets 中设置 `PAPERGUARD_WECHAT_APP_ID`、`PAPERGUARD_WECHAT_APP_SECRET` 和独立的 `PAPERGUARD_MP_BINDING_SECRET`; 未配置时 MP 登录保持关闭并返回明确错误码
 - 订阅消息模板映射通过环境变量 `PAPERGUARD_WECHAT_SUBSCRIBE_TEMPLATES` 下发 JSON（事件类型 → 模板 ID），源码与 compose 不写入可用凭据或模板字面量；未配置时只走站内消息
 - 微信真机 / 合法域名 UAT 前置：在 `miniprogram/` 执行 `npm run check:wechat-uat`。该门禁只打印阻塞项（合法域名、AppID、服务端凭据是否已从环境注入、订阅模板、真机点击），**不能替代开发者工具/真机验收**。`localhost`、裸 IP、`example.com` / `example.edu` 等占位域名一律失败关闭；构建微信小程序时 `VITE_API_BASE_URL` 必须是备案 HTTPS 域名。凭据只从受控环境读取，源码与报告不写入可用字面量。
@@ -248,9 +265,12 @@ docker compose up -d --build
 ### 升级
 
 ```bash
+# 仅适用于本地调试
 git pull
 docker compose up -d --build
 ```
+
+正式环境升级须按上文「后端构建身份与发布闭环」检出目标完整 SHA、执行 `ops/freeze-build-identity.py` 冻结 `backend/app/_build_info.json`，并设置 `PAPERGUARD_REQUIRE_BUILD_IDENTITY=1` 构建镜像（避免 `/api/version` 返回 503 `missing`）。
 
 ### 备份数据
 
@@ -260,10 +280,33 @@ docker run --rm -v paperguard_data:/data -v $(pwd):/backup alpine tar czf /backu
 
 ## API
 
+以下列出核心与常用公开接口（已对照 `backend/app/api/*.py` 核验；完整路由以运行实例的 OpenAPI 为准）。
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/templates` | 模板列表 |
-| GET/POST/PUT/DELETE | `/api/templates/{id}` | 模板 CRUD(结构+样式+封面字段) |
+| GET | `/api/health` | 基础健康检查 |
+| GET | `/api/health/live` | 进程存活探针 |
+| GET | `/api/health/ready` | 就绪探针（校验业务存储可访问） |
+| GET | `/api/version` | 匿名后端构建身份声明（`Cache-Control: no-store`；缺失或无效返回 503） |
+| GET/POST | `/api/templates` | 模板列表与创建 |
+| GET/PUT/DELETE | `/api/templates/{tpl_id}` | 模板读取、更新与删除(结构+样式+封面字段) |
+| POST | `/api/templates/admission/assess` | 保存前评估模板准入状态（不落库） |
+| GET | `/api/templates/capability-gaps` | 租户作用域、无 PII 的模板能力缺口雷达（需教师/管理员） |
+| GET/POST | `/api/templates/import-jobs` | 列出或提交异步 `template.import` 导入任务（POST 返回 202） |
+| GET | `/api/templates/import-jobs/{job_id}` | 查询异步模板导入任务状态、阶段进度及结果载荷 |
+| POST | `/api/templates/import-jobs/{job_id}/retry` | 重试作用域内可重试的失败导入任务 |
+| POST | `/api/templates/strip-comments` | 生成删除批注后的模板副本（不修改原文件） |
+| POST | `/api/templates/import` | 上传 Word 文档直接识别样式配置 |
+| POST | `/api/templates/parse` | 解析上传的 `.doc`/`.docx` 模板候选（可选规范文档） |
+| GET | `/api/templates/parse/candidates` | 列出可见的模板解析候选 |
+| GET | `/api/templates/parse/candidates/{candidate_id}` | 获取单个模板解析候选详情 |
+| POST | `/api/templates/parse/assess` | 评估模板解析候选 |
+| POST | `/api/templates/parse/writing-profile` | 为模板候选准备写作画像（writing profile） |
+| POST | `/api/templates/parse/confirm` | 确认模板解析候选 |
+| POST | `/api/templates/parse/publish` | 基于已确认且具备试排证据的候选发布模板 |
+| GET | `/api/templates/{tpl_id}/writing-specification` | 读取模板写作规范 |
+| POST | `/api/templates/{tpl_id}/writing-profile/propose` | 生成模板写作画像建议 |
+| POST | `/api/templates/{tpl_id}/publish-writing-profile` | 发布模板写作画像 |
 | GET | `/api/projects` | 项目列表 |
 | POST | `/api/projects` | 基于模板创建写作项目 |
 | GET/PUT/DELETE | `/api/projects/{id}` | 项目读写 |
@@ -286,7 +329,8 @@ docker run --rm -v paperguard_data:/data -v $(pwd):/backup alpine tar czf /backu
 | GET | `/api/policies/{id}/audit` | 查看规范审计记录 |
 | GET | `/api/audit` | 按资源、动作、操作者和组织范围查询统一审计投影 |
 | GET | `/api/audit/export` | 按同一权限与筛选条件导出脱敏审计 CSV |
-| GET | `/api/organizations` | 组织层级与作用域 |
+| GET/POST | `/api/organizations` | 组织层级列表与创建（`POST` 仅活跃系统管理员，见 PR #53） |
+| GET/PUT/DELETE | `/api/organizations/{unit_id}` | 组织节点读取、更新与删除 |
 | GET | `/api/projects/{id}/check` | 按模板快照和项目规范生成统一检查报告 |
 | GET | `/api/projects/{id}/check-runs` | 查看项目检查运行记录 |
 | GET | `/api/projects/{id}/compliance-report` | 生成送审/归档合规报告 |
@@ -314,6 +358,14 @@ docker run --rm -v paperguard_data:/data -v $(pwd):/backup alpine tar czf /backu
 | GET | `/api/saas/v1/context` | 返回服务端解析的租户、成员、能力和授权版本上下文 |
 | GET/POST | `/api/saas/v1/tenants` | 平台管理员创建租户；成员可读取被授权租户列表 |
 | GET/POST | `/api/saas/v1/tenants/{tenant_id}/memberships` | 成员范围读取与平台管理员成员绑定 |
+| POST | `/api/saas/v1/tenants/{tenant_id}/first-owner` | 平台管理员在已批准 draft 租户绑定首位所有者 |
+| POST | `/api/saas/v1/tenants/{tenant_id}/activate` | 平台管理员租户启用检查入口（当前受限切片仍拒绝启用） |
+| GET/POST | `/api/saas/v1/projects` | 租户/成员限定空白手写项目列表与创建 |
+| GET/PATCH | `/api/saas/v1/projects/{project_id}` | 租户/成员限定空白手写项目读取与 CAS 更新 |
+| POST | `/api/saas/v1/projects/{project_id}/exports`、`/jobs` | 未隔离导出/任务入口（当前受限切片显式拒绝） |
+| GET | `/api/saas/v1/ai/requests` | 限定租户/成员的 AI 请求元数据列表（不返回正文） |
+| GET | `/api/saas/v1/ai/requests/{request_id}/recovery-plan` | 查询单条 AI 请求元数据恢复计划 |
+| POST | `/api/saas/v1/ai/requests/{request_id}/reconciliation` | 将 `unknown` 状态标记为 `reconciliation_required`（CAS，不重发/退款） |
 | POST | `/api/projects/{id}/export-preview` | 正式下载前只读预览版本、规范门禁、缺失项、章节/表格/图片/公式摘要 |
 | POST | `/api/auth/mp/login` | 微信 code 换取已绑定会话或一次性绑定票据 |
 | POST | `/api/auth/email/code` | 发送邮箱验证码；密码恢复使用 `purpose=password_reset` |
@@ -341,7 +393,7 @@ PAPERGUARD_WORKER_ONCE=1 python -m app.worker
 ```bash
 cd backend
 pip install -r requirements-dev.txt   # 含 pytest/Pillow；生产镜像只装 requirements.txt
-pytest -q        # 当前 657 passed, 2 skipped: 引擎 / docx 读写 / 模板/项目 API / 规范生命周期 / 工作流与安全回归 / 小程序认证契约
+pytest -q        # 以当轮 CI / 本地实际运行结果为准（不写死具体数字）；覆盖引擎 / docx 读写 / 模板与项目 API / 规范生命周期 / 工作流与安全回归 / 小程序认证契约
 ```
 
 ## 模板与规则

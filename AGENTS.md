@@ -23,7 +23,7 @@ PaperGuard：论文格式检查 / 修复工具，FastAPI + Vue3。
 ## 2. 构建与测试（硬门禁）
 
 - 后端：先按 README 为执行环境安装 `backend/requirements-dev.txt` 开发依赖，或激活已具备这些依赖且满足根目录 `pyproject.toml` 的项目 venv（Python >=3.10）。当前机器的 `python3.12` 存在，但该解释器尚未安装 pytest；准备好依赖后，从仓库根目录执行 `cd backend && python3.12 -m pytest -q`。以本轮结果为准，不固定用例数。
-- 前端学院管理相关：从仓库根目录执行 `cd frontend && npm run check:college-admin`
+- 前端学院管理相关：从仓库根目录执行 `cd frontend && npm run check:college-admin`（`.github/workflows/ci.yml` 的 `frontend` job 已强制执行该硬门禁）
 - 小程序：以下命令均在 `miniprogram/` 执行：
   - `npm run test:flow`（本地逻辑测试，不替代真机）
   - `npm run check:wechat-uat`（真机前置门禁；`UAT-MP-DEVICE` 固定为 BLOCKED，退出码 2 是预期的，不要"修绿"它；脚本不能代替真机点击）
@@ -83,8 +83,8 @@ PaperGuard：论文格式检查 / 修复工具，FastAPI + Vue3。
 ## 1. 项目速览
 - 论文格式检查/修复工具；单学校试点为交付边界，组织层级不是租户，真机/UAT 边界保留。
 ## 2. 常用命令
-- 构建、测试与迁移沿用上文；lint 和本地启动先核对 README、各端依赖清单。
-<!-- TODO: 上述来源未明确的构建、测试、lint、本地启动、迁移命令均待确认；不按技术栈猜命令。 -->
+- 构建、测试、类型检查与迁移沿用上文及 `README.md`；前端 `npm run dev` / `build` / `test` / `typecheck` / `test:paragraphs` / `check:college-admin` 已见于 `frontend/package.json` 与 `.github/workflows/ci.yml`。
+- 仍待确认项：仓库当前未配置独立 lint 脚本或 linter 配置（`frontend/package.json`、`pyproject.toml` 与 `.github/workflows/` 均未发现 ESLint / Ruff / Flake8 等）。
 ## 3. 代码与目录规范
 - 新增后端业务沿用 `backend/app/` 分层，前端在 `frontend/`，小程序在 `miniprogram/`；不改引擎公共接口。
 - 沿用已有命名、配置与密钥规则；密钥只进受控配置，绝不提交仓库、日志或报告。
@@ -95,7 +95,6 @@ PaperGuard：论文格式检查 / 修复工具，FastAPI + Vue3。
 - 本地测试和门禁全部通过后才能宣称完成
 - 部署、发版、删除数据、修改生产配置、修改数据库迁移账本，必须逐条向我确认；分类不确定时也先确认
 - 不接受把 localhost / example.com 等占位配置说成"已配置完成"
-- 本次同步只授权手册编辑；不授权提交、推送、合并、部署或启动额外代理。
 ## 5. Token 节约守则
 - 先 `rg` / `grep` 定位再精读目标文件，禁止无目的扫全仓
 - 同一文件不重复读，读过的内容记下来复用
